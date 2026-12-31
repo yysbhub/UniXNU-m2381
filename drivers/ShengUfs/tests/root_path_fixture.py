@@ -25,9 +25,7 @@ def build_library(source, out, verified_root, openssl):
             '-c', str(verified_root / name), '-o', str(target)], check=True)
         objects.append(str(target))
     library = out / 'root-path.dylib'
-    import sys
-    linker = ['-dynamiclib'] if sys.platform == 'darwin' else ['-shared']
-    subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-fPIC', *linker,
+    subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-dynamiclib',
         '-I', str(verified_root / 'include'), '-I', str(openssl / 'include'),
         str(source / 'RootPathBridge.cpp'), *objects, '-L', str(openssl / 'lib'), '-lcrypto',
         '-o', str(library)], check=True)

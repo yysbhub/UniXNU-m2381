@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Bounded offline original lifecycle instrument; no desktop claim.
-// m2381 fork of the sheng 24A446 probe (donor iPadOS 27.0.1-24A446, the lane this
-// board switched to on 2026-10-29): the registration path, observation surfaces and
-// GPU hand-off wiring are unchanged. The sheng board probes the late sweep calls
-// strongly (cpufreq, GPU power, touch, WiFi, ADSP, battery, audio, buttons,
-// backlight, DPU, HID) are not compiled on this board -- their calls are removed;
-// the weak-import probes (thermal, thermal level, board clock, GPU pool,
-// bluetooth, USB, ethernet, software AES, keyboard) are removed too -- this
-// ld64 errors on unresolved weak references where Apple's binds them to zero
-// (the BootProgressTelemetryDefs.c zero-link rule). The keystore face keeps its
-// own trigger (the device series' offline-keystore-start.patch site), so its call
-// is removed here too. This board reaches SpringBoard through the display lane alone.
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -28,10 +17,13 @@
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
+extern "C" void sheng_external_display_static_init(void) __asm__("__GLOBAL__sub_I_ShengExternalDisplay.cpp") __attribute__((weak_import));
+extern "C" IOService *sheng_external_display_allocate(void) __attribute__((weak_import));
 extern "C" void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 extern "C" IOService *native_gop_presenter_create(void);
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter,*activeGOPNub;
+static IOService *activeExternalDisplay,*activeExternalNub;
 // GPU hand-off presenter (fb-gpu=1, phase 4): lives beside the display driver, which offers it frames instead of copying them.
 static IOService *gpuHandoffPresenter;
 extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
@@ -153,14 +145,19 @@ void native_legacy_surface_rejected(uint64_t width,uint64_t height,uint32_t form
     native_legacy_rej_surface[0]=width;native_legacy_rej_surface[1]=height;native_legacy_rej_surface[2]=format;native_legacy_rej_surface[3]=planes;
     native_legacy_rej_surface[4]=stride;native_legacy_rej_surface[5]=allocation;native_legacy_rej_surface[6]=bytes;
 }
-// The display's request layout (rectangles, masks, options, dimensions, surfaces).
-// m2381 fork: the driver's native_legacy_request_layout definition dies under
-// dead-strip and this ld64 errors on the unresolved weak reference, so the
-// 24A446 layout (legacy-display-24A446.json request offsets) is carried here.
+// The display's request layout (rectangles, masks, options, dimensions, surfaces); the iPadOS 17 one when the display has none.
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" const unsigned native_legacy_request_layout[6] __attribute__((weak_import));
+#endif
 static void recordRejectedSwap(unsigned reason,const void *request,const void *surface) {
     const unsigned char *bytes=reinterpret_cast<const unsigned char *>(request);
     if(!bytes)return;
-    static const unsigned layout[6]={17,81,984,996,1008,2944};
+    static const unsigned ios17[6]={17,81,792,804,816,2624};
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    const unsigned *layout=&native_legacy_request_layout?native_legacy_request_layout:ios17;
+#else
+    const unsigned *layout=ios17;
+#endif
     native_legacy_rej_reason=reason;
     uint64_t surfaces[4]={};memcpy(surfaces,bytes+layout[5],sizeof(surfaces));
     for(unsigned i=0;i<4;++i)native_legacy_rej_surfaces[i]=surfaces[i];
@@ -242,16 +239,19 @@ extern "C" unsigned native_legacy_swap_timeline(char *out,unsigned cap) {
 // properties reported at that rate, and the rate.
 static volatile uint64_t vsyncEvents[6];
 static volatile unsigned vsyncHz;
-// Each tick event: (0 armed, 1 sent, 2 idle stop, 3 late, 4 started, 5 refresh reported).
-// m2381 fork: the kernel.vsync.bin ring (sheng BootDiagExport.c native_legacy_vsync_ring)
-// is not carried on this board, so only the event counters are kept.
+// Each tick event while the diagnostic export holds a ring (BootDiagExport.c kernel.vsync.bin): (mach time << 3) | event, events as above
+// (0 armed, 1 sent, 2 idle stop, 3 late, 4 started, 5 refresh reported). native_legacy_vsync_count counts every one.
+extern "C" {uint64_t *native_legacy_vsync_ring;volatile uint32_t native_legacy_vsync_count;}
 void native_legacy_vsync_observed(unsigned event,unsigned hz) {
     if(event<6)vsyncEvents[event]=vsyncEvents[event]+1;
     vsyncHz=hz;
+    if(uint64_t *ring=native_legacy_vsync_ring) {
+        const uint32_t n=__atomic_fetch_add(&native_legacy_vsync_count,1u,__ATOMIC_RELAXED);
+        ring[n&65535]=(mach_absolute_time()<<3)|(event&7);
+    }
 }
-// m2381 fork: the compositor format counters (native_legacy_formats, component b0d812d)
-// are not carried at this board's component pin, so the scanout report keeps the
-// prepare counters and the vsync events only.
+// What the compositor presents and where each frame goes (NativeLegacyDisplay.cpp native_legacy_formats).
+extern "C" volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
 // The scanout report: the prepare counters, the refresh tick (sent stays 0 while no client asks for vsync messages: the macOS render server
 // paces itself with its own display timer at the published refresh interval), then the formats: swaps accepted as BGRA/compressed BGRA/half
 // float, refused for their format with the last such format, and the frames' paths: fetched by the display pipes, copied by the GPU client
@@ -261,8 +261,13 @@ extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap) {
         native_legacy_prepare_calls,native_legacy_prepare_failures,native_legacy_prepare_retried,native_legacy_prepare_max_attempts,
         (unsigned long long)(native_legacy_prepare_wait_us/1000),vsyncHz,(unsigned long long)vsyncEvents[1],(unsigned long long)vsyncEvents[0],
         (unsigned long long)vsyncEvents[2],(unsigned long long)vsyncEvents[3],(unsigned long long)vsyncEvents[4],(unsigned long long)vsyncEvents[5]);
+    if(&native_legacy_formats && at<cap) {
+        const volatile uint32_t *f=native_legacy_formats;
+        at+=(unsigned)snprintf(out+at,cap-at," fmt %u/%u/%u no %u:%08x direct %u gpu %u/%u cpu %u/%u",f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9]);
+    }
     return at;
 }
+extern "C" void sheng_backlight_display(bool on) __attribute__((weak_import));   // AppleARMBacklight.cpp
 void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const void *request,const void *surface) {
     if(accepted)native_legacy_swap_stage(0);
     if(accepted)native_legacy_swap_accepted_count=native_legacy_swap_accepted_count+1;
@@ -271,6 +276,7 @@ void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const 
     native_legacy_swap_validation_result=accepted;native_legacy_swap_validation_reason=reason;
     native_legacy_swap_request=(uintptr_t)request;native_legacy_swap_surface=(uintptr_t)surface;
     native_legacy_swap_validation_checkpoint(accepted,reason,request,surface);
+    (void)sheng_backlight_display;
 }
 // Time of the pixel copy into the scanout buffer (counter ticks): swaps completed, last/maximum/sum, for the banner.
 volatile uint64_t native_legacy_copy_n,native_legacy_copy_last,native_legacy_copy_max,native_legacy_copy_sum,native_legacy_copy_bytes_last,native_legacy_copy_bytes_sum;
@@ -503,7 +509,9 @@ void native_legacy_display_probe(void) {
     if(native_legacy_stage)return;
     native_legacy_stage=1;void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if(!handle){native_legacy_display_checkpoint();return;}
-    native_legacy_display_static_init();native_gop_presenter_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
+    native_legacy_display_static_init();
+    {unsigned dpLvl=0;if(PE_parse_boot_argn("dp",&dpLvl,sizeof dpLvl) && dpLvl>=3u && &sheng_external_display_static_init)sheng_external_display_static_init();}
+    native_gop_presenter_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
     if(native_legacy_meta_status){native_legacy_display_checkpoint();return;}
     PE_Video video={};native_legacy_stage=2;
     if(PE_current_console(&video) || !video.v_baseAddr || !video.v_width || !video.v_height || video.v_depth!=32
@@ -524,25 +532,89 @@ void native_legacy_display_probe(void) {
     native_legacy_display_checkpoint();
 }
 void native_legacy_display_late_probe(void);
-// m2381 fork: the strong board-probe externs (native_hid_input_probe, native_keystore_probe,
-// native_touch_probe, sheng_cpufreq_probe, sheng_wifi_probe, sheng_adsp_probe,
-// sheng_battery_probe, sheng_audio_probe, sheng_buttons_probe, sheng_backlight_probe,
-// sheng_dpu_probe) and their calls are removed -- none of those probes is compiled on this
-// board; the keystore face keeps its own trigger (offline-keystore-start.patch) and the GPU
-// probe returns with the r131 lane as a weak import below. The weak imports skip on their
-// null checks.
+extern "C" void native_hid_input_probe(void) __attribute__((weak_import));
+extern "C" void native_goodix_touch_probe(void) __attribute__((weak_import));
+extern void native_keystore_probe(void);
+extern void sheng_cpufreq_probe(void);
+extern "C" void sheng_thermal_probe(void) __attribute__((weak_import));
+extern "C" void sheng_thermal_level_probe(void) __attribute__((weak_import));
+extern "C" void sheng_gpu_pool_probe(void) __attribute__((weak_import));
+extern void sheng_gpu_power_probe(void);
+extern void sheng_adsp_probe(void);
+extern void sheng_battery_probe(void);
+extern void sheng_dpu_probe(void);
+extern "C" int sheng_ext_display_attach(void) {
+    if (activeExternalDisplay) return 0;
+    if (!&sheng_external_display_allocate) return -1;
+    IOService *parent = IOService::getResourceService();
+    IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+    if (!parent || !dtParent) { OSSafeReleaseNULL(dtParent); return -2; }
+    IOService *extDisp = sheng_external_display_allocate();
+    IOService *extNub = new IOService;
+    int rc = -3;
+    if (extDisp && extNub && extDisp->init() && extNub->init()) {
+        extNub->setName("ShengExternalFramebuffer");
+        const char extType[] = "ext-display-subsystem";
+        OSData *extTypeData = OSData::withBytes(extType, sizeof(extType));
+        if (extNub->attach(parent) && extNub->start(parent)) {
+            bool extDt = false;
+            if (extTypeData && extNub->setProperty("device_type", extTypeData)) {
+                extNub->setProperty("external", kOSBooleanTrue);
+                extNub->setName("dispext0", gIODTPlane);
+                extDt = extNub->attachToParent(dtParent, gIODTPlane);
+            }
+            SInt32 extScore = 0;
+            bool extAttached = false, extStarted = false;
+            if (extDt && extDisp->probe(extNub, &extScore) == extDisp) {
+                extAttached = extDisp->attach(extNub);
+                if (extAttached) extStarted = extDisp->start(extNub);
+            }
+            if (extStarted) {
+                activeExternalDisplay = extDisp;
+                activeExternalNub = extNub;
+                extDisp = nullptr;
+                extNub = nullptr;
+                rc = 0;
+            } else {
+                IOLog("sheng ext: attach failed dt=%u att=%u\n", extDt ? 1u : 0u, extAttached ? 1u : 0u);
+                if (extAttached) extDisp->detach(extNub);
+                if (extDt) extNub->detachFromParent(dtParent, gIODTPlane);
+                extNub->stop(parent);
+                extNub->detach(parent);
+                rc = extDt ? (extAttached ? -6 : -5) : -4;
+            }
+        }
+        OSSafeReleaseNULL(extTypeData);
+    }
+    OSSafeReleaseNULL(extDisp);
+    OSSafeReleaseNULL(extNub);
+    OSSafeReleaseNULL(dtParent);
+    return rc;
+}
 // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its
 // 240 s limit), and the TimeSync clock manager waits for quiet too, so a service whose matching never ends holds up the network, TimeSync
 // and everything waiting on them (macOS run28: en0 named after 240 s, WindowServer waiting on clocksyncd). Every 10 s for 10 minutes, while
 // the root's busy count is not 0, the busy leaves (a busy service none of whose children is busy) are logged when the set changes: class,
 // name, busy count, and whether the service's own matching has finished.
+extern "C" int boot_kthread_report_nth(const char *prefix, unsigned nth, char *name, unsigned name_size, char *out, unsigned size);
 // [0] the latest busy set, [1..3] matching threads that are not idle, for the diagnostic page (BootLog.c).
 extern "C" {char native_iokit_busy_text[4][192];}
 namespace {
-// IOKit's matching threads, once, when the same busy set has stayed for two rounds.
-// m2381 fork: the thread walker (BootUiTraceProbe.c boot_kthread_report_nth) is not
-// carried on this board, so the thread rows are not reported.
+// IOKit's matching threads, once, when the same busy set has stayed for two rounds: which thread holds a service's matching and where.
 void reportConfigThreads() {
+    unsigned kept = 1;
+    for (unsigned n = 0, tries = 0; n < 16 && tries < 64; ++tries) {
+        char name[64], where[400];
+        // The kernel task's lock is only tried: a busy lock is taken again a little later.
+        if (boot_kthread_report_nth("IOConfigThread", n, name, sizeof name, where, sizeof where)) {
+            if (n >= 1 && tries > 8) break;
+            IOSleep(5);
+            continue;
+        }
+        IOLog("IOKit matching thread %u %s: %s\n", n, name, where);
+        if (kept < 4) snprintf(native_iokit_busy_text[kept++], sizeof native_iokit_busy_text[0], "T%u %.40s %.140s", n, name, where);
+        ++n;
+    }
 }
 void busyReport(void *, wait_result_t) {
     char last[400] = "";
@@ -594,27 +666,22 @@ void busyReport(void *, wait_result_t) {
 
 void native_legacy_display_late_probe(void) {
     {thread_t thread = nullptr; if (kernel_thread_start(busyReport, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);}
-    // r130 (s123): the input lane. HidInputProbe (offline-hid-input=1) registers the owned IOHIDDevice once
-    // IOHIDFamily is loaded; the Goodix probe (touch=1..4) then reads the panel and publishes into that device
-    // (touch-hid=1 subscribes the sink). Both are weak: a kernel built without the Goodix archive skips them.
-    {
-        extern void native_hid_input_probe(void) __attribute__((weak_import));
-        extern void native_goodix_touch_probe(void) __attribute__((weak_import));
-        if (&native_hid_input_probe) native_hid_input_probe();
-        if (&native_goodix_touch_probe) native_goodix_touch_probe();
-    }
-    // r131 (2026-11-16): the GPU lane's staged power/GMU/Metal probe. Compiled into this
-    // archive by build-gop-legacy-display-27.py when CONFIG_XNU_NATIVE_ADRENO=y; weak, so a
-    // GPU-less kernel skips. gpu-power=1..9 arms it (stage 1 = read-only snapshot; the
-    // probe itself starts a thread that sleeps 10 s first).
-    {
-        extern void sheng_gpu_power_probe(void) __attribute__((weak_import));
-        if (&sheng_gpu_power_probe) sheng_gpu_power_probe();
-    }
-    // m2381 fork: the strong board-probe calls (keystore, cpufreq, touch, WiFi,
-    // ADSP, battery, audio, buttons, backlight, DPU, HID) are removed -- none of those
-    // probes is compiled on this board and the keystore face keeps its own trigger
-    // (offline-keystore-start.patch). The weak imports skip on their null checks.
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // First: AppleImage4's start already waits for an IOAESAccelerator, holding its expert lock (SoftwareAesProbe.cpp).
+    if (sheng_software_aes_probe) sheng_software_aes_probe();
+#endif
+    // m2381 upstream-NativeMetal board probe suite (excludes Xiaomi-only tablet peripherals).
+    native_keystore_probe();
+    sheng_cpufreq_probe();
+    if (&sheng_thermal_probe) sheng_thermal_probe();
+    if (&sheng_thermal_level_probe) sheng_thermal_level_probe();
+    if (&sheng_gpu_pool_probe) sheng_gpu_pool_probe();
+    sheng_gpu_power_probe();
+    sheng_adsp_probe();
+    sheng_battery_probe();
+    sheng_dpu_probe();
+    if (&native_hid_input_probe) native_hid_input_probe();
+    if (&native_goodix_touch_probe) native_goodix_touch_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     // The IOSurface root service: iOS and iPadOS name it IOCoreSurfaceRoot; macOS leaves it unnamed, so its name is its class,
@@ -697,6 +764,10 @@ void native_legacy_display_late_probe(void) {
                             }
                         }
                         finishUnitScalePolicy(true);
+                        {
+                            unsigned dpLvl=0;
+                            if(PE_parse_boot_argn("dp",&dpLvl,sizeof dpLvl) && dpLvl>=3u)(void)sheng_ext_display_attach();
+                        }
                         OSSafeReleaseNULL(displayTreeParent);
                         native_legacy_display_checkpoint();return;
                     }
@@ -712,5 +783,17 @@ void native_legacy_display_late_probe(void) {
     }
     native_legacy_stage=7;display->release();native_legacy_released=1;native_legacy_stage=8;
     native_legacy_display_checkpoint();
+}
+// Pre-launchd display publication barrier: ensures IOMobileFramebufferLegacy finishes publishing
+// before launchd starts WindowServer / backboardd (bounded wait, never blocks indefinitely).
+extern "C" void sheng_wait_display_ready(uint32_t timeout_ms) {
+    unsigned enabled = 0;
+    if (!PE_parse_boot_argn("offline-legacy-register", &enabled, sizeof(enabled)) || enabled != 1) return;
+    if (!timeout_ms) timeout_ms = 3000u;
+    for (uint32_t elapsed = 0; elapsed < timeout_ms; elapsed += 10u) {
+        const uint32_t st = __atomic_load_n(&native_legacy_stage, __ATOMIC_ACQUIRE);
+        if (st >= 8u) return;
+        IOSleep(10);
+    }
 }
 }

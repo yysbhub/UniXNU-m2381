@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 // Shared production parser. Requires hostRead4k, SHA256, diagnostics and C memory primitives.
+#ifndef UNIXNU_SHENG_ROOT_PARTITION
+#define UNIXNU_SHENG_ROOT_PARTITION "userdata"
+#endif
+static constexpr char kRootPartitionName[] = UNIXNU_SHENG_ROOT_PARTITION;
+
 // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
 struct RootWindow {
   char name[32];
@@ -24,14 +29,7 @@ struct RootLayout {
   uint32_t ext4Blocks;                    // s_blocks_count_lo at byte 1028
 };
 
-// r131: the scratch holds one 4 KiB block (the root manifest) and the primary GPT's
-// entries, whose count this parser already bounds to 128 (16 KiB). kDataMax (128 KiB)
-// was sized for the UFS DMA window, not for this parser: the fileset emitter pins the
-// native kernel's __DATA at the start of the collection's __DATA root, where only
-// 0x1e8000 bytes precede com.apple.kec.Libm, and the Adreno740 archive's diagnostics
-// pushed the segment over it. 32 KiB keeps the parser (with 16 KiB of margin) and
-// returns 96 KiB of the window to the rest of the kernel.
-static uint8_t gScratch[32768];
+static uint8_t gScratch[kDataMax];
 
 static uint32_t le32 (const uint8_t *at)
 {
@@ -112,7 +110,6 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     *why = "GPT entries CRC";
     return false;
   }
-  static const char wanted[] = "userdata";
   bool found = false;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
@@ -130,15 +127,15 @@ static bool findRootLayout (RootLayout *layout, const char **why)
       }
     }
     bool match = true;
-    for (unsigned c = 0; c < sizeof (wanted); c++) {
-      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
+    for (unsigned c = 0; c < sizeof (kRootPartitionName); c++) {
+      if (entry[56 + 2 * c] != static_cast<uint8_t> (kRootPartitionName[c]) || entry[57 + 2 * c] != 0) {
         match = false;
         break;
       }
     }
     if (match) {
       if (found) {
-        *why = "duplicate userdata partition";
+        *why = "duplicate " UNIXNU_SHENG_ROOT_PARTITION " partition";
         return false;
       }
       layout->userdataFirst = le64 (entry + 32);
@@ -147,7 +144,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     }
   }
   if (!found || layout->userdataLast < layout->userdataFirst) {
-    *why = "no userdata partition";
+    *why = "no " UNIXNU_SHENG_ROOT_PARTITION " partition";
     return false;
   }
   gRootDiagnostic.first = layout->userdataFirst;
@@ -155,7 +152,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
   gRootDiagnostic.stage = "root manifest";
   // First block of the partition: manifest if the root image was flashed, ext4 otherwise.
   if (hostRead4k (0, layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
-    *why = "userdata first block read";
+    *why = UNIXNU_SHENG_ROOT_PARTITION " first block read";
     return false;
   }
   layout->magic0 = le32 (gScratch);

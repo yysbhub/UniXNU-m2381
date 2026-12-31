@@ -7,6 +7,7 @@
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
+#include "BootTime.h"
 #include <kern/sched_prim.h>
 #include <kern/sched.h>
 #include <kern/host.h>
@@ -35,23 +36,8 @@ static unsigned seconds(void);
 enum {BpCensus = 448};   // every process name of a boot (int-213: 389 names, 56 kept)
 static struct {char name[24];unsigned short started,exited,first;} census[BpCensus];
 static unsigned census_count,census_lock,census_dropped;
-// Queue pacing meter (r40: ~1 spawn/s kept the boot queue crawling at 12+
-// minutes with no UI): every exec'd process bumps the total and the per-second
-// accumulator before the census lock, so no spawn is lost to contention.
-// spawn_prev is the completed previous second's count; two photographs then
-// give both the average and the instantaneous rate.
-static unsigned spawn_total,spawn_second=~0U,spawn_this,spawn_prev;
-static void spawn_note(void) {
-  __atomic_fetch_add(&spawn_total,1,__ATOMIC_RELAXED);
-  unsigned now=seconds();
-  unsigned previous=__atomic_load_n(&spawn_second,__ATOMIC_RELAXED);
-  if(now!=previous && __atomic_compare_exchange_n(&spawn_second,&previous,now,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED))
-    __atomic_store_n(&spawn_prev,__atomic_exchange_n(&spawn_this,0,__ATOMIC_RELAXED),__ATOMIC_RELAXED);
-  __atomic_fetch_add(&spawn_this,1,__ATOMIC_RELAXED);
-}
 static void census_note(const char *name,int exited) {
   if(!name || !name[0])return;
-  if(!exited)spawn_note();
   if(__atomic_exchange_n(&census_lock,1,__ATOMIC_ACQUIRE)) {__atomic_fetch_add(&census_dropped,1,__ATOMIC_RELAXED);return;}
   unsigned i=0;
   while(i<census_count && strncmp(census[i].name,name,sizeof census[i].name-1))++i;
@@ -159,23 +145,14 @@ extern volatile unsigned boot_ui_trace_index __attribute__((weak_import));
 extern void boot_process_capture(void) __attribute__((weak_import));
 extern void boot_process_snapshot(void) __attribute__((weak_import));
 extern void boot_log_tick(unsigned) __attribute__((weak_import));
-// The UFS log writer's state (BootLog.o, always in the archive on this board):
-// 0 off 1 waiting for the window 2 writing 3 stopped after errors 4 stopped
-// (GPT changed). On the top row so a photograph proves the window is filling.
-extern volatile uint32_t boot_log_state,boot_log_rounds,boot_log_errors;
+extern void boot_log_startup_stage(int, const char *) __attribute__((weak_import));
 extern void sheng_cpufreq_poll(void) __attribute__((weak_import));
 extern char boot_process_rows[10][120] __attribute__((weak_import));
 extern unsigned boot_ui_trace_role_rows(unsigned,char [][120],unsigned,unsigned) __attribute__((weak_import));
-extern char native_touch_rows[5][120] __attribute__((weak_import));
+extern char native_touch_rows[4][120] __attribute__((weak_import));
 extern char native_cpufreq_row[120] __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile int native_hid_input_results[8] __attribute__((weak_import));
-// r130 stage 4: the offline HID probe's own gates. The owned IOHIDDevice is registered behind offline-hid-home=1 and an
-// IOHIDDevice instance-size match, and an unmet gate is silent, so the page carries them beside the report counters.
-extern volatile uint32_t native_hid_stage __attribute__((weak_import));
-extern volatile uint32_t native_hid_resource_found __attribute__((weak_import));
-extern volatile int native_hid_load_status __attribute__((weak_import));
-extern volatile uint32_t native_hid_class_sizes[5] __attribute__((weak_import));
 extern volatile uint32_t native_touch_loop_step __attribute__((weak_import));
 extern volatile uint32_t native_touch_seq,native_touch_count __attribute__((weak_import));
 extern volatile int native_touch_xs[12],native_touch_ys[12],native_touch_ids[12] __attribute__((weak_import));
@@ -191,13 +168,6 @@ extern volatile uint32_t __attribute__((weak_import)) armcpu_smp_requested,armcp
 extern volatile uint32_t __attribute__((weak_import)) armcpu_smp_step[8],armcpu_smp_seen_mpidr[8],armcpu_smp_fail[8],armcpu_smp_sys[8][5],armcpu_boot_sys[5],armcpu_gic_stride,armcpu_gic_typer_probe[2];
 extern volatile int32_t __attribute__((weak_import)) armcpu_smp_psci_rc[8];
 extern volatile uint32_t __attribute__((weak_import)) armcpu_irq_phase,armcpu_irq_id,armcpu_quiesce_calls,armcpu_halt_calls;
-extern volatile uint32_t __attribute__((weak_import)) armcpu_irq_ring[32],armcpu_irq_ring_at;
-extern volatile uint64_t __attribute__((weak_import)) armcpu_irq_long_drains,armcpu_spi_unhandled;
-extern volatile uint32_t __attribute__((weak_import)) armcpu_irq_drain_most,armcpu_spi_unhandled_id;
-// GopFramebuffer opens the swap lifecycle counters (swapstat[16], see NativeLegacyDisplay.cpp) and the family's 5 s cancels.
-extern volatile uint32_t __attribute__((weak_import)) native_legacy_swapstat[16];
-extern volatile uint32_t __attribute__((weak_import)) native_legacy_swap_pending;
-extern volatile uint64_t __attribute__((weak_import)) native_legacy_swap_timeouts;
 extern int nprocs;
 extern volatile int native_owner_root_accepted;
 
@@ -294,15 +264,12 @@ static void draw(unsigned now) {
           visible->reason == 1 ? "STOP: NO STAGE / IO ACTIVITY FOR 30s - diagnostic snapshot" :
           visible->reason == 2 ? "STOP: 120s OBSERVATION LIMIT - activity does not prove forward progress" :
           "UniXNU boot diagnostics - live XNU - native 4K - no automatic reboot";
-  // Session/build label from the sheng-build-tag boot argument (e.g. ks-001, gpu-003), so a photograph says which image it is.
+  // Session/build label from the build-tag boot argument (e.g. ks-001, gpu-003), so a photograph says which image it is.
   if(build_tag[0]) snprintf(b,sizeof(b)," [%s] %s",build_tag,title); else snprintf(b,sizeof(b)," %s",title);
   bar(0, b, 0xffffffff, visible->reason && !visible->continuous ? BP_BAR_STOP : BP_BAR_LIVE);
-  snprintf(b,sizeof(b),"time=%us idle=%us IRQ=%llu monitor=%llu lost=%u root=%d procs=%d free=%u spawn=%u %u/s log=%u r%u e%u",
+  snprintf(b,sizeof(b),"time=%us idle=%us IRQ=%llu monitor=%llu lost=%u root=%d procs=%d free=%u",
     now, now-visible->activity_at, irq_count, thread_count, visible->dropped,
-    native_owner_root_accepted, nprocs, vm_page_free_count,
-    __atomic_load_n(&spawn_total,__ATOMIC_RELAXED),
-    __atomic_load_n(&spawn_prev,__ATOMIC_RELAXED),
-    boot_log_state,boot_log_rounds,boot_log_errors); line(1,b,0xffffffff);
+    native_owner_root_accepted, nprocs, vm_page_free_count); line(1,b,0xffffffff);
   snprintf(b,sizeof(b),"%s requests=%llu verified4K=%llu failures=%llu integrity=%u published=%u",
     native_virtio_ready && !native_ufs_blocks_published ? "OFFLINE VIRTIO" : "UFS",
     visible->reads,visible->verified,visible->failures,native_ufs_integrity_failures,native_ufs_blocks_published);
@@ -316,10 +283,7 @@ static void draw(unsigned now) {
   snprintf(b,sizeof(b),"TCR=%llx TTBR0=%llx TTBR1=%llx SCTLR=%llx",tcr,ttbr0,ttbr1,sctlr); line(3,b,0xffffffff);
   snprintf(b,sizeof(b),"last IRQ PC=%llx PSR=%llx SP=%llx (sample, not a fault diagnosis)",last_pc,last_psr,last_sp); line(4,b,0xffffffff);
   unsigned latest = visible->history_count ? (visible->history_count-1)%BP_HISTORY : 0;
-  // The age is the time since the last stage line went up (each exec attempt
-  // makes one): a growing age with healthy UFS/IIRQ numbers is a hung spawn,
-  // the blind spot the exit rows cannot show (a hung job never FAILs).
-  snprintf(b,sizeof(b),"stage +%us: %.94s",now-visible->history[latest].seconds,visible->history[latest].text); line(5,b,0xff00ffff);
+  snprintf(b,sizeof(b),"stage: %.106s",visible->history[latest].text); line(5,b,0xff00ffff);
   if(!__atomic_exchange_n(&exit_lock,1,__ATOMIC_ACQUIRE)) {
     exit_snapshot=exit_records;
     __atomic_store_n(&exit_lock,0,__ATOMIC_RELEASE);
@@ -405,26 +369,6 @@ static void draw(unsigned now) {
     if(!(&native_touch_stage_req && native_touch_stage_req))line(42,b,0xffaaaaaa);
     snprintf(b,sizeof(b),"CPU IRQ phase=%u id=%u quiesce=%u halt=%u; phase 0=exit 2=clock 4=IPI 6=EOI; sleep-disabled=1",
       armcpu_irq_phase,armcpu_irq_id,armcpu_quiesce_calls,armcpu_halt_calls);line(37,b,0xffffff00);
-    if(&armcpu_irq_ring && &armcpu_irq_ring_at){
-      // The last 8 INTIDs the GIC handed out (id only; the core is the ring word's top byte) and the most frequent id of
-      // the last 32: a storm is one INTID repeating, so this row names it without a window guess. Spurious 1020-1023 reads
-      // are not recorded. long/most = IRQ drains over 128 and the longest (a level line nobody clears); unh = SPIs taken
-      // without a handler and the last such id (the dispatcher disables those instead of acknowledging them forever).
-      const uint32_t total=__atomic_load_n(&armcpu_irq_ring_at,__ATOMIC_RELAXED);
-      uint32_t ids[32],topId=0,topN=0;unsigned have=total>32?32:total;
-      for(unsigned i=0;i<32;++i)ids[i]=__atomic_load_n(&armcpu_irq_ring[i],__ATOMIC_RELAXED)&0xffffffu;
-      for(unsigned i=0;i<have;++i){unsigned n=1;for(unsigned j=i+1;j<have;++j)if(ids[j]==ids[i])++n;if(n>topN){topN=n;topId=ids[i];}}
-      unsigned n=(unsigned)snprintf(b,sizeof(b),"IRQ RING n=%u last:",total);
-      if(n>=sizeof(b))n=(unsigned)sizeof(b)-1;
-      for(unsigned k=have>8?have-8:0;k<have&&n<sizeof(b)-8;++k){n+=(unsigned)snprintf(b+n,sizeof(b)-n," %u",ids[k]);if(n>=sizeof(b))n=(unsigned)sizeof(b)-1;}
-      if(have&&n<sizeof(b)-24){n+=(unsigned)snprintf(b+n,sizeof(b)-n," | top=%u x%u",topId,topN);if(n>=sizeof(b))n=(unsigned)sizeof(b)-1;}
-      if(&armcpu_irq_long_drains&&n<sizeof(b)-30){n+=(unsigned)snprintf(b+n,sizeof(b)-n," long=%llu/%u",
-        (unsigned long long)armcpu_irq_long_drains,armcpu_irq_drain_most);if(n>=sizeof(b))n=(unsigned)sizeof(b)-1;}
-      if(&armcpu_spi_unhandled&&n<sizeof(b)-30){n+=(unsigned)snprintf(b+n,sizeof(b)-n," unh=%llu/%u",
-        (unsigned long long)armcpu_spi_unhandled,armcpu_spi_unhandled_id);}
-      (void)n;
-      line(22,b,0xffffff00);
-    }
     if(&armcpu_smp_requested){
       unsigned n=(unsigned)snprintf(b,sizeof(b),"SMP req=%u run=%u cond=%u boot=%x |",
         armcpu_smp_requested,armcpu_smp_running,armcpu_smp_conduit,armcpu_boot_mpidr&0xffffff);
@@ -440,16 +384,13 @@ static void draw(unsigned now) {
     }
     if(&native_cpufreq_stage && native_cpufreq_stage>=2)line(39,native_cpufreq_row,0xff00ccff);
     {
-      // The same raw counter delta converted two ways: with the device-tree timebase (what the kernel and user space use)
-      // and with CNTFRQ_EL0. They agree only if the device-tree timebase matches the counter. mach_absolute_time() is
-      // avoided on purpose: this path runs very early, before per-CPU data exists.
+      // The raw counter's elapsed time beside the exported Mach timebase.
       static uint64_t count0;
-      uint64_t counter=ticks(),ns=0;
+      uint64_t counter=ticks();
       if(!count0)count0=counter;
-      absolutetime_to_nanoseconds(counter-count0,&ns);
-      uint64_t kms=ns/1000000,cms=boot_progress_frequency?(counter-count0)*1000/boot_progress_frequency:0;
-      snprintf(b,sizeof(b),"CLK cntfrq=%llu dt-timebase=%llu dt-converted=%llums cntfrq-converted=%llums (equal if the timebase is right)",
-        (unsigned long long)boot_progress_frequency,(unsigned long long)gPEClockFrequencyInfo.timebase_frequency_hz,kms,cms);
+      uint64_t cms=boot_progress_frequency?(counter-count0)*1000/boot_progress_frequency:0;
+      snprintf(b,sizeof(b),"CLK cntfrq=%llu mach-timebase=%llu raw-elapsed=%llums",
+        (unsigned long long)boot_progress_frequency,(unsigned long long)gPEClockFrequencyInfo.timebase_frequency_hz,(unsigned long long)cms);
       line(40,b,0xff00ccff);
     }
     // A panic on a secondary core flashes the panic screen while this monitor keeps running and redraws over it. Keep the
@@ -474,19 +415,6 @@ static void draw(unsigned now) {
       native_legacy_swap_validation_calls,native_legacy_swap_validation_result,native_legacy_swap_validation_reason,
       native_legacy_transfer_calls,(unsigned)native_legacy_transfer_status,native_legacy_transfer_bytes,
       native_legacy_retirement_calls);line(32,b,0xffffff00);
-    if(&native_legacy_swapstat){
-      // The swap lifecycle counters (NativeLegacyDisplay.cpp: [0] validated, [1] kicks, [2] refused in flight, [5] latch holds,
-      // [6] fence waits begun, [7] CPU copies, [11] retires, [15] deepest validated queue) plus the family's 5 s cancels and
-      // the live queue depth: a validated swap the family cancels leaves the queue at depth>=1 while retires stop.
-      snprintf(b,sizeof(b),"SWAPQ val=%llu kick=%llu xfer=%llu nohead=%llu fwait=%llu copy=%llu ret=%llu depth=%u/%u to=%llu max=%uus",
-        (unsigned long long)native_legacy_swapstat[0],(unsigned long long)native_legacy_swapstat[1],
-        (unsigned long long)native_legacy_swapstat[2],(unsigned long long)native_legacy_swapstat[4],
-        (unsigned long long)native_legacy_swapstat[6],(unsigned long long)native_legacy_swapstat[7],
-        (unsigned long long)native_legacy_swapstat[11],
-        &native_legacy_swap_pending?native_legacy_swap_pending:0,native_legacy_swapstat[15],
-        &native_legacy_swap_timeouts?(unsigned long long)native_legacy_swap_timeouts:0ull,
-        (unsigned)native_legacy_swapstat[13]);line(23,b,0xffff6600);
-    }
     if(&native_legacy_swap_rejected_count && native_legacy_swap_rejected_count) {
       snprintf(b,sizeof(b),"REJ acc=%u rej=%u r=%u s0=%llx cls=%.24s s1=%llx s2=%llx s3=%llx",
         native_legacy_swap_accepted_count,native_legacy_swap_rejected_count,native_legacy_rej_reason,
@@ -543,12 +471,7 @@ static void draw(unsigned now) {
   if(&native_touch_stage_req && native_touch_stage_req && &native_touch_rows) {
     // Touch replaces the TIMER/OBS rows (42-43) while it is requested: its summary row and the HID report counters.
     line(42,native_touch_rows[0],0xff00ffcc);
-    if(&native_hid_input_events && &native_hid_stage) {
-      snprintf(b,sizeof(b),"TOUCH HID started=%u driver=%u touch-reports=%u result=%d key-reports=%u | h st=%u ld=%d rs=%u sz=%u | pad dots=%u",
-        native_hid_input_events[2],native_hid_input_events[4],native_hid_input_events[6],native_hid_input_results[6],
-        native_hid_input_events[5],native_hid_stage,native_hid_load_status,native_hid_resource_found,native_hid_class_sizes[4],touch_dots);
-      line(43,b,0xff00ffcc);
-    } else if(&native_hid_input_events) {
+    if(&native_hid_input_events) {
       snprintf(b,sizeof(b),"TOUCH HID started=%u driver=%u touch-reports=%u result=%d key-reports=%u | pad dots=%u",
         native_hid_input_events[2],native_hid_input_events[4],native_hid_input_events[6],native_hid_input_results[6],
         native_hid_input_events[5],touch_dots);
@@ -654,7 +577,7 @@ void boot_progress_init(void) {
   if (!boot_progress_frequency) return;
   boot_progress_epoch=ticks(); state.limit=120; state.stall=30;
   state.continuous=opt==2; enabled=opt;
-  PE_parse_boot_argn("sheng-build-tag",build_tag,sizeof(build_tag));build_tag[sizeof(build_tag)-1]=0;
+  PE_parse_boot_argn("build-tag",build_tag,sizeof(build_tag));build_tag[sizeof(build_tag)-1]=0;
   if (PE_parse_boot_argn("boot-diag-resume",&resume_after,sizeof(resume_after)) && (resume_after<5 || resume_after>3600)) resume_after=0;
   boot_progress_stage("PE initialized; early native mappings");
 }
@@ -667,11 +590,7 @@ void boot_progress_bind(uintptr_t base,unsigned w,unsigned h,unsigned rb,unsigne
   if (base >= 0xffff000000000000ULL && depth == 32 && w >= 720 && w <= 4096 &&
       h >= 560 && h <= 4096 && rb >= w*4 && rb <= 65536 &&
       base <= UINTPTR_MAX-(uint64_t)h*rb) {
-    display.frame=base;display.width=w;display.height=h;display.stride=rb;// 2026-10-31: 1080-class panels (Meizu 20 1080x2400) landed on scale 1 and the
-  // 6x14 diagnostic font was unreadable; give any >=1000x>=1400 (either orientation)
-  // panel scale 2. The pixel loops clamp columns to the framebuffer width, and the
-  // right-side ext overlay skips itself via its width guard when 120 cols no longer fit.
-    display.scale=(w>=2160 && h>=1400)?3:((w>=1000 && h>=1400)||(w>=1400 && h>=1000))?2:1;
+    display.frame=base;display.width=w;display.height=h;display.stride=rb;display.scale=w>=2160 && h>=1400?3:1;
     memset(display.previous,0xff,sizeof(display.previous));
     // Terminate the sentinels before strcmp.
     for(unsigned i=0;i<48;++i) display.previous[i][BP_COLS-1]=0;
@@ -692,6 +611,7 @@ void boot_progress_putc(char c) {
   release();
 }
 void boot_progress_stage(const char *text) {
+  if (&boot_log_startup_stage) boot_log_startup_stage(0, text);
   if (!enabled || !take()) return;
   unsigned now=seconds();
   char stamped[BP_COLS], name[32]={0};
@@ -705,6 +625,7 @@ void boot_progress_stage(const char *text) {
   release();
 }
 void boot_progress_process_stage(int pid,const char *name,const char *text) {
+  if (&boot_log_startup_stage) boot_log_startup_stage(pid, text);
   if(!enabled || !take())return;
   char stamped[BP_COLS];unsigned now=seconds();
   if(!strncmp(text,"exec process signature",22))census_note(name,0);
@@ -765,12 +686,9 @@ size_t boot_progress_spawn_rows(char *out,size_t cap) {
   return at;
 }
 // Sampling profile (int-146): every interrupt that lands in a process records that process's interrupted PC, user (EL0) or kernel, in a
-// ring of recent samples; boot_progress_profile_rows ranks them per process for the UFS log. One packed word per sample:
+// ring of the last 64K samples; boot_progress_profile_rows ranks them per process for the UFS log. One packed word per sample:
 // pid << 48 | kernel << 47 | pc & (2^47 - 1) (a kernel PC is rebuilt by setting the top 17 bits).
-// 2026-10-30: the fileset emitter pins native __DATA at the start of the collection's __DATA root, ahead of the first retained
-// kext's data (23F84: 2142 KiB before com.apple.driver.AppleARMPlatform). The 64K/32K rings (2 MiB of BSS) overflowed that slot
-// (native __DATA 3824 KiB); 4K/4K keeps the profiler functional at 160 KiB with ~200 KiB of slack.
-enum {BpProfSamples = 1024};
+enum {BpProfSamples = 65536};
 static uint64_t bp_prof[BpProfSamples];
 static uint32_t bp_prof_head;
 // Interrupted samples per core and process (pid % 61), since boot: shows which cores the busy processes run on.
@@ -779,7 +697,7 @@ static uint32_t bp_cpu_cnt[8][64];
 // ml_set_interrupts_enabled, i.e. timer interrupts held pending by an interrupts-masked section, which only its callers can name.
 // Per sample: pc and three return addresses, each as its low 32 bits (kernel text lies in one 4 GiB window); 0 = frame not inside the
 // interrupted thread's kernel stack.
-enum {BpKernSamples = 1024};
+enum {BpKernSamples = 32768};
 static uint32_t bp_kern[BpKernSamples][4];
 static uint32_t bp_kern_head;
 static void bp_kernel_chain(uint64_t pc) {
@@ -1063,12 +981,11 @@ static void crash_banner(unsigned now) {
   // GPU CPU-cache maintenance (all passes: submissions, completions, allocations) since the last paint and in total, per submission,
   // the longest single pass and how much memory user BOs hold write-combined.
   if(&native_adreno_cache_stats && &native_adreno_coherence && native_adreno_coherence[0]) {
-    uint64_t f=0;__asm__ volatile("mrs %0, cntfrq_el0":"=r"(f));if(!f)f=19200000;
     uint64_t t=native_adreno_cache_stats[0],b=native_adreno_cache_stats[1],sub=native_adreno_coherence[0];
     uint64_t dt=t-banner_cache_ticks,db=b-banner_cache_bytes,ds=sub-banner_submits;
     snprintf(rows[n++],120,"GPUC  last: subs=%llu cache_ms=%llu MB=%llu per_sub_us=%llu | all: subs=%llu ms=%llu max_us=%llu wc_MB=%llu off@%u",
-      (unsigned long long)ds,(unsigned long long)(dt*1000/f),(unsigned long long)(db>>20),(unsigned long long)(ds?dt*1000000/f/ds:0),
-      (unsigned long long)sub,(unsigned long long)(t*1000/f),(unsigned long long)(native_adreno_cache_stats[2]*1000000/f),
+      (unsigned long long)ds,(unsigned long long)boot_mach_ms(dt),(unsigned long long)(db>>20),(unsigned long long)(ds?boot_mach_us(dt)/ds:0),
+      (unsigned long long)sub,(unsigned long long)boot_mach_ms(t),(unsigned long long)boot_mach_us(native_adreno_cache_stats[2]),
       (unsigned long long)(native_adreno_cache_stats[4]>>8),&native_adreno_wc_distrusted?native_adreno_wc_distrusted:0);
     banner_cache_ticks=t;banner_cache_bytes=b;banner_submits=sub;
     // The write-combine audit (int-100): submissions and IB lines compared, lines a CPU cache held dirty or stale, the first dirty page's
@@ -1078,8 +995,8 @@ static void crash_banner(unsigned now) {
       snprintf(rows[n++],120,"GPUW  audited=%u lines=%u dirty=%u stale=%u attr=%x fail=%x reset=%u audit_us=%llu reassert_us=%llu",
         native_adreno_wc_audit[0],native_adreno_wc_audit[1],native_adreno_wc_audit[2],native_adreno_wc_audit[3],
         &native_adreno_audit_attr?native_adreno_audit_attr:0,native_adreno_wc_audit[4],native_adreno_wc_audit[5],
-        (unsigned long long)(&native_adreno_audit_ticks?native_adreno_audit_ticks*1000000/f:0),
-        (unsigned long long)(&native_adreno_reassert_ticks?native_adreno_reassert_ticks*1000000/f:0));
+        (unsigned long long)(&native_adreno_audit_ticks?boot_mach_us(native_adreno_audit_ticks):0),
+        (unsigned long long)(&native_adreno_reassert_ticks?boot_mach_us(native_adreno_reassert_ticks):0));
   }
   // SpringBoard and backboardd as the process probe last saw them (threads, run state, wired/user counters), when they exist.
   if(&boot_process_rows)
@@ -1173,10 +1090,10 @@ static void crash_banner(unsigned now) {
 }
 static void touch_overlay_locked(void);
 static void touch_overlay(void) {
-  // sheng-banner=0 switches every on-screen diagnostic painting off once the system owns the display (the UFS log carries the same rows):
+  // banner=0 switches every on-screen diagnostic painting off once the system owns the display (the UFS log carries the same rows):
   // the painters hold render_busy for about a million uncached stores, which a swap's scanout hand-off has to wait for.
   static int banner_off=-1;
-  if(banner_off<0){unsigned v=1;PE_parse_boot_argn("sheng-banner",&v,sizeof(v));banner_off=v==0;}
+  if(banner_off<0){unsigned v=1;PE_parse_boot_argn("banner",&v,sizeof(v));banner_off=v==0;}
   if(banner_off)return;
   __atomic_fetch_add(&touch_passes,1,__ATOMIC_RELAXED);
   // Same rule as the text renderer: draw only while holding render_busy, so a display handoff (which takes it before
@@ -1266,9 +1183,9 @@ static void monitor(void *arg, wait_result_t result) {
     thread_block(THREAD_CONTINUE_NULL);
   }
 }
-// The boot core is a little A510, and the scheduler, which sees equal cores, hands it work first (lowest idle core number). A
-// lowest-priority thread bound to it keeps it busy so work goes to the big cores while any is idle, and still gives way to real work
-// when none is (sheng-cpu0-park=0 turns it off). Compositing frames ran 40 fps without it and 55 fps with it.
+// The boot core is a little A510. Without cluster types the scheduler sees equal cores and hands it work first (lowest idle core
+// number); a lowest-priority thread bound to it (cpu0-park=1) keeps it busy so work goes to the big cores while any is idle.
+// Compositing frames ran 40 fps without it and 55 fps with it. With E and P clusters the Edge scheduler places work, so it is off.
 static void cpu0_park(void *arg, wait_result_t result) {
   (void)arg;(void)result;
   thread_set_thread_name(current_thread(),"cpu0_park");
@@ -1292,7 +1209,7 @@ void boot_progress_start(void) {
     else __atomic_store_n(&process_worker_status,3,__ATOMIC_RELEASE);
   }
   if(kernel_thread_start_priority(touch_monitor,0,BASEPRI_KERNEL,&thread)==KERN_SUCCESS)thread_deallocate(thread);
-  {unsigned park=1;PE_parse_boot_argn("sheng-cpu0-park",&park,sizeof(park));
+  {unsigned park=0;PE_parse_boot_argn("cpu0-park",&park,sizeof(park));
    if(park==1 && kernel_thread_start_priority(cpu0_park,0,1,&thread)==KERN_SUCCESS)thread_deallocate(thread);}
   boot_progress_stage(state.continuous ?
     "monitor continuous: deadlines warn only; OS remains running" :

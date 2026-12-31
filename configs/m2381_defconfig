@@ -1,93 +1,23 @@
-# Kernel configuration of the m2381 image. CONFIG_XNU_<NAME> becomes XNU_<NAME> for the kernel build.
-#
-# 2026-10-29 (ipados-26.5.2-23F84 arm64e lane): reshaped onto the proven sheng
-# arm64e subset (their feat/ipados27-gpu-parity configs/sheng_ipados26_defconfig).
-# The 21H461-lane constructs whose provider archives are 21H461-donor-pinned are
-# OFF and return per-topic when re-derived for the 23F84 donor:
-#   storage bindings (190-slot IOBlockStorageDevice pin + arm64e AUTH vtable
-#   relocs), verified-root probe/stub (20H392/21H461 policies), VirtioMmioBlock
-#   transport, mockfs fixture, native legacy display (no 23F84 ABI fixture
-#   exists upstream; sheng's display lane is 24A446-only), ShengPlatformPower
-#   (PMGR is prelinked from the 23F84 fileset roots).
-# Root/storage authorization on this lane is the upstream source-storage model
-# (CONFIG_XNU_SOURCE_STORAGE + a source storage archive) — not yet wired for
-# m2381; the kernel itself builds and the fileset emitter runs.
-
+# Meizu 20 Classic (m2381, SM8550) -- upstream UniXNU + NativeMetal (16 KiB CPU + 4 KiB GPU hybrid)
 CONFIG_XNU_BUILD_ARCHIVES=y
-CONFIG_XNU_SOURCE_CORECRYPTO14=y
-CONFIG_XNU_SOURCE_PTHREAD=y
-CONFIG_XNU_ARM_DT_PLATFORM=y
-CONFIG_XNU_ARMCPU=y
-CONFIG_XNU_NATIVE_UFS=y
-# 2026-10-29: off with the sheng arm64e shape — the NativeAES guard requires
-# CRYPTO_BOOTSTRAP=prelinked, and this lane runs "source"; the SoftwareAES
-# component (archive-05) provides the AES surface.
-# CONFIG_XNU_NATIVE_AES is not set
-CONFIG_XNU_NATIVE_RAM_BLOCK=y
-CONFIG_XNU_TRUST_CACHE_RUNTIME=y
-CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
-# 2026-10-29: off with the archives above (21H461-donor providers).
-# CONFIG_XNU_NATIVE_VIRTIO_BLOCK is not set
-# CONFIG_XNU_SOURCE_MOCKFS is not set
-# CONFIG_XNU_VERIFIED_ROOT_PROBE is not set
-# 2026-11-14 (r116, s105): the 10-29 lane switch left this =n behind the
-# archives retirement - the display archive built but the kernel-side hook
-# compiled out and the link gate skipped the force_load (bsd_init.o flags
-# XNU_NATIVE_LEGACY_DISPLAY=0, stamp 0:0, zero display strings in the noctf).
-# The 24A446 display lane needs it =y (the 21H461 lane carried it =y).
-CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
-CONFIG_XNU_NATIVE_GOODIX_TOUCH=y
-# OWNER_ROOT_AUDIT/TRUST stay ON (sheng_ipados26_defconfig parity): the
-# owner-root kernel paths bind to the source-storage archive's
-# SourceRootBinding.cpp queries, not to the dropped probe/stub archives.
+CONFIG_XNU_ARM64_16K_PAGES=y
+CONFIG_XNU_EXTRA_CFLAGS="-Os -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=n
+CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+CONFIG_XNU_DT_PANIC_REGION=y
+CONFIG_XNU_ARMVIRT_PLATFORM=n
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a -Wl,-force_load,{tree}/build/goodix-touch/libGoodixTouch.a"
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
+CONFIG_XNU_SOURCE_STORAGE=y
 CONFIG_XNU_OWNER_ROOT_AUDIT=y
 CONFIG_XNU_OWNER_ROOT_TRUST=y
-# 2026-10-29 (ipados-26.5.2 lane): off — the 23F84 fileset prelinks the original
-# com.apple.driver.ApplePMGR (profile roots), so the board-side ShengPlatformPower
-# nub publisher is not built (its vtable audit + AON pins are 21H461-donor
-# constants; phase 2 re-derives the charging stack). The soc patch's guarded
-# call sites compile out with this unset.
-# CONFIG_XNU_SHENG_PMGR is not set
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
 CONFIG_XNU_OWNER_CACHE_MOUNT=y
 CONFIG_XNU_OWNER_CACHE_STARTUP=y
 CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
-CONFIG_XNU_DT_PANIC_REGION=y
-CONFIG_XNU_ZONE_PGZ_ALIGNMENT_PROBE=y
-CONFIG_XNU_NATIVE_ARCH_TIMER=y
-CONFIG_XNU_NATIVE_PAN=y
-# The full BootProgress diagnostic (donor-agnostic; the telemetry providers the
-# baseline cannot weak-resolve are linked as explicit zeros by
-# build-boot-progress-telemetry.py — force_loaded below).
-CONFIG_XNU_BOOT_PROGRESS=y
-# r131 (2026-11-16, user decision: GPU+addon before buttons): the Adreno 740
-# kernel backend. The board-local inputs upstream keeps out of git are now
-# generated from device:dts/m2381.dts (prepare-m2381-gmu*.py) and the phone's
-# own signed firmware set (.cache/firmware/m2381-gpu). This switch force-loads
-# build/adreno740/libAdreno740.a and makes the display archive compile
-# package/GpuPowerProbe.cpp instead of the neutral GPU stubs.
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="2A5E9027-D9E1-40F9-983C-41BD3F1994F5"
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
 CONFIG_XNU_NATIVE_ADRENO=y
-
-# arm64e lane shape (sheng_ipados26/27_defconfig): corecrypto from source (the
-# seal step in payload.py is arm64e-required) and chained fixups. The root
-# authorization is the upstream source-storage model: on arm64e the ShengUfs
-# component recipe IS build-sheng-source-storage.py (build-arm-driver.py
-# routes it), whose archive embeds the verified-root-23F84 policy pair.
-CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
-CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
-CONFIG_XNU_SOURCE_STORAGE=y
-# Use signed 544-byte manifest headers shipped in scripts/policies/ipados-27.0.1-24A446/
-# when building without full local manifest.bin tables (block tables live in userdata).
-CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
-# The owner RAM Data seed volume UUID (built by the payload step, donor
-# independent). The donor cryptex volume UUID comes from the OS profile
-# (ipados-27.0.1-24A446: systemos_volume_uuid = F914C62A-AD00-47C6-8281-5746291C339A).
-CONFIG_XNU_OWNER_DATA_VOLUME_UUID="18AB5557-DC2D-469B-8758-855E60F5B0DF"
-# The source-storage archive rides the NATIVE_UFS gate (build/sheng-ufs/
-# libShengUfs.a is the same object set as libShengSourceStorage.a — forcing
-# both duplicates every symbol, 2026-10-30). Only the telemetry zero-defs need
-# the explicit force_load.
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/boot-progress-telemetry/libBootProgressTelemetry.a"
-CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
-CONFIG_XNU_ARMVIRT_PLATFORM=n

@@ -22,26 +22,7 @@ int main()
   reset(); r[0x800/4]=0x80000061; r[0xc00/4]=69; r[0x804/4]=0x80000062; r[0xc04/4]=68; r[(128+67)*4096/4]=1; p=plan(); assert(!p.error && p.bank==66);
   reset(); for(unsigned k=0;k<8;++k){r[(0x800+4*k)/4]=0x80000100+k;r[(0xc00+4*k)/4]=69-k;}
   p=plan(); assert(p.error && !__builtin_strcmp(p.error,"reserved context bank already used") && p.bank==69);
-  // The handoff firmware's own UFS mapping of our stream (the binary UFSDxe
-  // leaves SMR2 stream 0x60 -> S2CR2 TRANSLATE CBNDX=2 behind) is retaken,
-  // not refused: the group keeps its slot and configure retargets it.
-  reset(); r[(0x800+4*2)/4]=0x80000060; r[(0xc00+4*2)/4]=2; p=plan();
-  assert(!p.error && !p.reuse && p.slot==2 && p.bank==69);
-  {
-    auto read=[&](unsigned at){return r.at(at/4);};
-    std::vector<std::pair<unsigned,uint32_t>> order;
-    auto write=[&](unsigned at,uint32_t value){ r.at(at/4)=value; order.emplace_back(at,value); };
-    assert(!configureUfsSmmu(p,0x60,read,write));
-    unsigned s2crAt=0xffffffffU, smrAt=0xffffffffU;
-    for (unsigned k=0;k<order.size();++k) {
-      if (order[k].first==0xc00+4*2) s2crAt=k;
-      if (order[k].first==0x800+4*2) smrAt=k;
-    }
-    assert(s2crAt!=0xffffffffU && smrAt!=0xffffffffU && s2crAt<smrAt);
-    assert(r[(0xc00+4*2)/4]==69 && r[(0x800+4*2)/4]==0x80000060U);
-  }
-  reset(); r[0x800/4]=0x80000060; r[0xc00/4]=1;
-  p=plan(); assert(!p.error && !p.reuse && p.slot==0 && p.bank==69);
+  reset(); r[0x800/4]=0x80000060; r[0xc00/4]=1; assert(plan().error);
   // Our stream already mapped to the fallback bank by an earlier run (the top bank held by another stream): reused, not refused.
   reset(); r[0x800/4]=0x80000061; r[0xc00/4]=69; r[0x804/4]=0x80000060; r[0xc04/4]=68; r[(0x1000+4*68)/4]=0x10000;
   p=plan(); assert(!p.error && p.reuse && p.bank==68 && p.slot==1);
@@ -101,12 +82,100 @@ int main()
   assert(!planUfsSmmu(0x60,0xfffffffffULL,1,read).error);
   r[0x28/4]&=~(1U<<12); assert(plan().error);
   reset(); r[0x20/4]&=~(1U<<30); assert(plan().error);
-  // A reused context with an unexpected VMID/attribute is not repaired: the
-  // plan abandons that bank and retakes the stream group onto a clean one.
+  // Reused context with an unexpected VMID/attribute must not be repaired.
   reset(); p=plan(); drop=0xffffffffU; assert(!configure());
-  r[(0x1800+4*p.bank)/4]=0x10001; p=plan();
-  assert(!p.error && !p.reuse && p.slot==127 && p.bank==68);
-  writes.clear(); assert(!configure() && writes.size()>=5);
-  assert(r[(0xc00+4*127)/4]==68 && read((128+68)*4096/4)==0);
-  puts("PASS: SMMU geometry/conflicts, VA64 high-DMA regression, full-range width limits, ordered configuration, reuse/repair and blocked-write refusal");
+  r[(0x1800+4*p.bank)/4]=0x10001; p=plan(); assert(p.error);
+  writes.clear(); assert(configure() && writes.empty());
+  {
+    uint32_t tcr2 = 0;
+    assert(ufsSmmuSupports36BitStage1(0x40000080U, 0x5111U, &tcr2)); // SM8550 IDR2: 36-bit IAS/OAS/UBS
+    assert(tcr2 == (1U | (7U << 15)));
+    assert(ufsSmmuSupports36BitStage1(0x40000080U, 0x5555U, &tcr2)); // 48-bit clamps OAS to 5
+    assert(tcr2 == (5U | (7U << 15)));
+    assert(!ufsSmmuSupports36BitStage1(0x40000080U, 0x5110U, &tcr2)); // 32-bit IAS rejected
+    assert(!ufsSmmuSupports36BitStage1(0x40000080U, 0x5101U, &tcr2)); // 32-bit OAS rejected
+    assert(!ufsSmmuSupports36BitStage1(0x40000080U, 0x5011U, &tcr2)); // 32-bit UBS rejected
+    assert(!ufsSmmuSupports36BitStage1(0x00000080U, 0x5111U, &tcr2)); // No S1TS rejected
+    assert(!ufsSmmuSupports36BitStage1(0x40000080U, 0x4111U, &tcr2)); // No 4K granule rejected
+    uint64_t l1[512];
+    const uint64_t tblPa = 0x8c1234000ULL;
+    ufsSmmuFillIdentityL1(l1, tblPa);
+    assert(l1[0] == (tblPa | 3ULL));                       // Self-referencing L0->L1 table pointer (i564 safe)
+    assert(l1[1] == 0);                                    // Below 0x80000000 unmapped
+    assert(l1[2] == ((2ULL << 30) | kUfsSmmuBlockWbIs));   // 0x80000000 low bank start
+    assert(l1[3] == ((3ULL << 30) | kUfsSmmuBlockWbIs));   // 0xc0000000 low bank
+    assert(l1[35] == ((35ULL << 30) | kUfsSmmuBlockWbIs)); // 0x8c0000000 12 GiB high bank
+    assert(l1[63] == ((63ULL << 30) | kUfsSmmuBlockWbIs)); // 63..64 GiB top
+    assert(l1[64] == 0 && l1[511] == 0);
+  }
+  // UFS Auto-Hibern8 AHIT encode/decode checks.
+  assert(ufsAhitEncodeMs(0) == 0 && ufsAhitDecodeMs(0) == 0);
+  assert(ufsAhitEncodeMs(15) == ((3U << 10) | 15U) && ufsAhitDecodeMs(ufsAhitEncodeMs(15)) == 15U);
+  assert(ufsAhitEncodeMs(1000) == ((3U << 10) | 1000U) && ufsAhitDecodeMs(ufsAhitEncodeMs(1000)) == 1000U);
+  assert(ufsAhitEncodeMs(2500) == ufsAhitEncodeMs(1000));
+  assert(ufsAhitDecodeMs((6U << 10) | 10U) == 0);
+  // Dedicated Stage-1 bank reservation: startFromTop=1 picks banks-2 and leaves banks-1 free for SmmuBypass.h.
+  reset();
+  {
+    auto p0 = planUfsSmmu(0x60, 0xd0000000ULL, 0x10000, [&](unsigned o) { return r[o/4]; }, 1);
+    assert(!p0.error && p0.bank == 68); // banks=70 -> banks-2 = 68; banks-1 = 69 stays untouched for SmmuBypass.h!
+    r[(0x800 + 4 * p0.slot) / 4] = 0x80000060U;
+    r[(0xc00 + 4 * p0.slot) / 4] = p0.bank;
+    auto p1 = planUfsSmmu(0x1401, 0x9c900000ULL, 8ULL << 20, [&](unsigned o) { return r[o/4]; }, 1);
+    assert(!p1.error && p1.bank == 67); // Wi-Fi falls through to banks-3 = 67; banks-1 = 69 still untouched!
+  }
+  // A warm reset can leave our own stream on a bank an earlier run of this driver used. The dedicated search (startFromTop=1) moves the
+  // stream, with its queue stopped, instead of refusing to boot; each result must also go through the ordered configuration.
+  {
+    auto leave=[&](unsigned group,unsigned stream,unsigned bank,uint32_t sctlr) {
+      r[(0x800+4*group)/4]=0x80000000U|stream; r[(0xc00+4*group)/4]=bank;
+      r[(0x1000+4*bank)/4]=0x10000; r[(0x1800+4*bank)/4]=1; r[(128+bank)*4096/4]=sctlr;
+    };
+    auto rd=[&](unsigned at){return r.at(at/4);};
+    auto dedicated=[&]{return planUfsSmmu(0x60,0x8cb5e9000ULL,0x22000,rd,1);};
+    auto settles=[&](unsigned group,unsigned bank) {
+      const UfsSmmuPlan m=dedicated();
+      if (m.error || m.slot!=group || m.bank!=bank) return false;
+      bool ordered=true;
+      const char *e=configureUfsSmmu(m,0x60,rd,[&](unsigned at,uint32_t v){
+        // The stream reaches the bank only once the bank is a 64-bit bypass.
+        if (at==0xc00+4*group) ordered=rd(0x1800+4*bank)==1 && rd(0x1000+4*bank)==0x10000 && rd((128+bank)*4096)==0;
+        r.at(at/4)=v;
+      });
+      return !e && ordered && rd(0x800+4*group)==0x80000060U && rd(0xc00+4*group)==bank && rd((128+bank)*4096)==0;
+    };
+    reset(); leave(5,0x60,69,0); assert(settles(5,68));        // the top bank, from a run that searched from the top
+    assert(rd((128+69)*4096)==0 && rd(0x1000+4*69)==0x10000);  // which is left as it was, for the shared bypass streams
+    reset(); leave(5,0x60,69,0); leave(6,0x1c00,69,0); assert(settles(5,68));   // shared with another stream: that one stays
+    assert(rd(0xc00+4*6)==69);
+    reset(); leave(5,0x60,68,0x61); assert(settles(5,68));     // our own bank with stage 1 still on: reset
+    reset(); leave(5,0x60,66,0x61); assert(settles(5,68));     // a lower bank of ours
+    reset(); leave(5,0x60,69,0); leave(6,0x61,68,0); assert(settles(5,67));     // the dedicated bank is taken: the next one
+    reset(); leave(5,0x60,68,0); assert(dedicated().reuse);    // nothing to move: reused as before
+    // Still refused: a bank outside the range this driver hands out (firmware or another OS), a masked or a double mapping.
+    reset(); leave(5,0x60,1,0); assert(dedicated().error);
+    reset(); leave(5,0x60,69,0); r[(0x800+4*5)/4]|=1U<<16; assert(dedicated().error);
+    reset(); leave(5,0x60,69,0); leave(6,0x60,69,0); assert(dedicated().error);
+    // A bank of another stream that translates is never reset.
+    reset(); leave(5,0x60,69,0); for (unsigned k=0;k<8;++k) leave(10+k,0x100+k,68-k,1); assert(dedicated().error);
+    for (unsigned k=0;k<8;++k) assert(rd((128+68-k)*4096)==1);
+  }
+  // 16K-aligned DPU SMMU 16 x 64 MiB slot table sizing & L1/L2/L3 indexing.
+  {
+    assert(kDpuSmmuSlots == 16U && kDpuSmmuSlotBytes == (64U << 20) && kDpuSmmuSlotTables == 32U);
+    assert(kDpuSmmuTablePages == 3U + 16U * 32U && kDpuSmmuTablePages == 515U);
+    const size_t bytes4k = dpuSmmuTableBytes(4096U);
+    const size_t bytes16k = dpuSmmuTableBytes(16384U);
+    assert(bytes4k == 515U * 4096U && (bytes4k % 4096U) == 0U);
+    assert(bytes16k == 516U * 4096U && (bytes16k % 16384U) == 0U && bytes16k >= bytes4k);
+    // Slot 0 starts at 0x10000000 (L1[0], L2[128]), slot 11 ends at 0x40000000, slot 12 starts at 0x40000000 (L1[1], L2[0]).
+    assert(dpuSmmuL1Index(kDpuSmmuWindow) == 0U && dpuSmmuL2Index(kDpuSmmuWindow) == 128U);
+    const uint32_t slot12Va = kDpuSmmuWindow + 12U * kDpuSmmuSlotBytes;
+    assert(slot12Va == 0x40000000U && dpuSmmuL1Index(slot12Va) == 1U && dpuSmmuL2Index(slot12Va) == 0U);
+    const uint32_t slot15End = kDpuSmmuWindow + kDpuSmmuSlots * kDpuSmmuSlotBytes;
+    assert(slot15End == 0x50000000U && slot15End < 0x80000000U); // splash identity blocks at 0x80000000..0xffffffff untouched
+    assert(dpuSmmuSlotL3WordOffset(0U) == 3U * 512U);
+    assert(dpuSmmuSlotL3WordOffset(15U) == (3U + 15U * 32U) * 512U);
+  }
+  puts("PASS: SMMU geometry/conflicts, VA64 high-DMA regression, full-range width limits, ordered configuration, reuse/repair, blocked-write refusal, Stage-1 36-bit WB-IS identity helpers, UFS AHIT, and 16K-aligned DPU SMMU layout");
 }
