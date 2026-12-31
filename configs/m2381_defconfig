@@ -36,6 +36,7 @@ CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
 # XNU_NATIVE_LEGACY_DISPLAY=0, stamp 0:0, zero display strings in the noctf).
 # The 24A446 display lane needs it =y (the 21H461 lane carried it =y).
 CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+CONFIG_XNU_NATIVE_GOODIX_TOUCH=y
 # OWNER_ROOT_AUDIT/TRUST stay ON (sheng_ipados26_defconfig parity): the
 # owner-root kernel paths bind to the source-storage archive's
 # SourceRootBinding.cpp queries, not to the dropped probe/stub archives.

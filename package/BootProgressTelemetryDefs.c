@@ -323,3 +323,10 @@ int __llvm_profile_write_buffer_internal(char *buffer, const char *dataBegin, co
     const char *namesBegin, const char *namesEnd) { (void)buffer;
     (void)dataBegin; (void)dataEnd; (void)countersBegin; (void)countersEnd; (void)bitmapBegin;
     (void)bitmapEnd; (void)namesBegin; (void)namesEnd; return 0; }
+
+// Weak zero-value stand-ins for diagnostics originally kept in unpushed local
+// ArmCpu / GopFramebuffer commits (5327d7d4 / be658c58). Real definitions win
+// automatically when those submodule patches are re-applied.
+__attribute__((weak)) volatile uint32_t armcpu_irq_ring[32] = {0};
+__attribute__((weak)) volatile uint32_t armcpu_irq_ring_at = 0;
+__attribute__((weak)) volatile uint32_t native_legacy_swap_pending = 0;
