@@ -28,7 +28,7 @@
   },
   "provenance": {
     "dt": "stock FDT of this phone (docs/hardware/stock-fdt.dts, /soc/qcom,kgsl-3d0@3d00000 qcom,gpu-pwrlevels-0 and qcom,gmu@3d69000 qcom,gmu-freq-table), translated to the upstream operating-points-v2 form; the upstream register windows come from the sm8550.dtsi of the pinned mainline tree (gpu 0x3d00000/0x40000, gmu 0x3d6a000/0x35000 + rscc 0x3d50000 + gmu_pdc 0xb280000, gpu SMMU 0x3da0000/0x40000; streams 0/1 GPU, 5 GMU)",
-    "firmware": "nura vendor harvest 2026-10-30 (meizu20 vendor-root firmware, also meizu20_linux vendor-fw-harvest): a740_sqe.fw 2b49a172 and a740_zap.mbn 3cc594a0 differ from sheng's signed blobs; gmu_gen70200.bin 1a2a419c is byte-identical to sheng/the mainline pin"
+    "firmware": "Flyme 10.2.0.0A vendor harvest (2026-12-31, M2381-10 256 GB): a740_sqe.fw f7c5f6e3, gmu_gen70200.bin 6f76eab7, a740_zap.mbn a1e831eb (original upstream pins from newer Flyme: a740_sqe.fw 2b49a172 / 74804 B, gmu_gen70200.bin 1a2a419c / 66844 B, a740_zap.mbn 3cc594a0 / 12088 B)"
   },
   "gpu_opps": [
     {"hz": 220000000, "level": 52, "acd": "0xc02f5ffd", "kbps": 2136718},
@@ -49,9 +49,9 @@
   "firmware": {
     "directory": ".cache/firmware/m2381-gpu",
     "files": {
-      "qcom/a740_sqe.fw": {"bytes": 74804, "sha256": "2b49a17244c0527a2d9728af2e255d4b26d18111bb595f010f167823ce5c5c1f"},
-      "qcom/gmu_gen70200.bin": {"bytes": 66844, "sha256": "1a2a419c39046d3141fc5fed5aa7f971de2db40cc7a1d89693c3e26fad64dd98"},
-      "qcom/sm8550/a740_zap.mbn": {"bytes": 12088, "sha256": "3cc594a0651edaad5b27124ececc3b71960dcb4eafbd20553534115a0136574a"}
+      "qcom/a740_sqe.fw": {"bytes": 74484, "sha256": "f7c5f6e34bbe69a65919096c116372f07837eb4776a7a81fa39f87a9a0cb9c42"},
+      "qcom/gmu_gen70200.bin": {"bytes": 66316, "sha256": "6f76eab70ad108d2917a5ce688e557436f5337d6f268b20c6c41efb4d98ae063"},
+      "qcom/sm8550/a740_zap.mbn": {"bytes": 12088, "sha256": "a1e831ebe5539f336ea4ffd7af4a3fad2f0818e1a7b02afc9d23c796b0424f37"}
     }
   }
 }

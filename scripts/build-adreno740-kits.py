@@ -5,7 +5,7 @@ The m2381 fork of sheng's build-adreno740-kits.py: same kit sources and the same
 required-definition gate; the generated headers come from prepare-m2381-gmu*.py,
 and the firmware is this phone's own signed set pinned in
 scripts/data/adreno-board-m2381.json (never sheng's)."""
-import hashlib, json, subprocess, sys
+import hashlib, json, os, subprocess, sys
 from pathlib import Path
 from kernel_target import TRIPLE
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,14 +70,31 @@ local = ROOT / board['firmware']['directory']
 embedded = [('_native_adreno_firmware_image', 'qcom/gmu_gen70200.bin'),
             ('_native_adreno_sqe_firmware_image', 'qcom/a740_sqe.fw'),
             ('_native_adreno_zap_image', 'qcom/sm8550/a740_zap.mbn')]
-assembly = ['.section __DATA_CONST,__const']
-for label, key in embedded:
-    path = local / key
-    blob = path.read_bytes() if path.is_file() else b''
-    if len(blob) != pins[key]['bytes'] or hashlib.sha256(blob).hexdigest() != pins[key]['sha256']:
-        sys.exit('firmware %s is missing or does not match its pin' % key)
-    assembly += ['.p2align 12', '.globl ' + label, label + ':', '.incbin ' + json.dumps(str(path)), label + '_end:',
-                 '.p2align 3', '.globl ' + label + '_size', label + '_size:', '.quad ' + label + '_end-' + label]
+present = [all((local / key).is_file() for _, key in embedded)][0]
+if not present and os.environ.get('UNIXNU_ALLOW_WEAK_GPU_FIRMWARE') == '1':
+    print('WARN: proprietary GPU firmware absent; emitting zero-size weak stubs (CI compile-only)')
+    assembly = [
+        '.section __DATA_CONST,__const',
+        '.p2align 3',
+        '.weak_definition _native_adreno_zap_image',
+        '.globl _native_adreno_zap_image',
+        '_native_adreno_zap_image:',
+        '.byte 0',
+        '.p2align 3',
+        '.weak_definition _native_adreno_zap_image_size',
+        '.globl _native_adreno_zap_image_size',
+        '_native_adreno_zap_image_size:',
+        '.quad 0',
+    ]
+else:
+    assembly = ['.section __DATA_CONST,__const']
+    for label, key in embedded:
+        path = local / key
+        blob = path.read_bytes() if path.is_file() else b''
+        if len(blob) != pins[key]['bytes'] or hashlib.sha256(blob).hexdigest() != pins[key]['sha256']:
+            sys.exit('firmware %s is missing or does not match its pin' % key)
+        assembly += ['.p2align 12', '.globl ' + label, label + ':', '.incbin ' + json.dumps(str(path)), label + '_end:',
+                     '.p2align 3', '.globl ' + label + '_size', label + '_size:', '.quad ' + label + '_end-' + label]
 (out / 'firmware.S').write_text('\n'.join(assembly) + '\n')
 subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-Wno-incompatible-sysroot', '-c', out / 'firmware.S',
                 '-o', out / 'firmware.o'], check=True)

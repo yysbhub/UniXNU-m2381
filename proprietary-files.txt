@@ -8,8 +8,10 @@
 # .cache/firmware/adsp-src/ (mdt + bNN splits harvested from this phone's
 # own Android image at meizu20_linux/vendor-fw-harvest/modem/image/).
 # Consumed via the boot_b appended segment (package-m2381-boot.py).
-adsp/adsp.mbn|acf95fd57030abb3a5a7b6e8fc830153d04bc54ab6a3d6eda898d9ea52c0eae1
-adsp/adsp_dtb.mbn|db6a6478771b28154d845b207a0e391c7c9037514cb6dd061d2e83cb7d7154f1
+# Flyme 10.2.0.0A vendor harvest (2026-12-31, M2381-10 256 GB):
+# (original upstream pins: adsp.mbn acf95fd57030abb3..., adsp_dtb.mbn db6a6478771b2815...)
+adsp/adsp.mbn|1026ce0c9ee93c3f56cf6b36e0f4c89c0a1d632e39a1694cb77613875fc9605b
+adsp/adsp_dtb.mbn|e5fc6ce990e72a113283e11033c5d710a77cd7987e0251c42ce81e37ab41887d
 
 # Forensic reader inputs (FLASHING §7): the pmOS EFI-stub kernel and the
 # 13-field newc initrd built in the nura lane, plus the sm8550 device tree

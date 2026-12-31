@@ -55,7 +55,7 @@ os_profile = "ipados-27.0.1-24A446"
 #     as nx729j), consistent with the on-device GPT.
 [userdata]
 first_lba = 0x238f68              # 2330472, 4 KiB sectors  [DEVICE]
-last_lba = 0x7621ffa              # 123871226               [DEVICE]
+last_lba = 0x3a9b3fa              # 61453306, 256 GB unit (225.5 GiB); upstream 512 GB unit was 0x7621ffa [DEVICE]
 lba_bytes = 4096
 # Stage 7 (2026-10-25): launchd exec'd but dyld had no libSystem and no dyld
 # cache — both live in the Cryptex1,SystemOS volume, so the cryptex window
@@ -148,6 +148,7 @@ archives = [
   # them (package/GpuPowerProbe.cpp) is compiled by the display archive recipe;
   # CONFIG_XNU_NATIVE_ADRENO=y force-loads libAdreno740.a.
   "component:Adreno740",
+  "fetch-adreno-inputs.py",
   "prepare-m2381-gmu.py",
   "prepare-m2381-gpu-smmu.py",
   "prepare-m2381-gmu-votes.py",

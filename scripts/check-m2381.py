@@ -130,8 +130,8 @@ def main():
         record(FAIL, 'userdata lba_bytes', 'm2381 LUN 0 is 4 KiB; anything else writes at half/double density')
     span = ud['last_lba'] - ud['first_lba'] + 1
     gib = span * ud['lba_bytes'] / 2**30
-    if not 400 < gib < 470:
-        record(FAIL, 'userdata span', f'{span} LBAs = {gib:.1f} GiB, outside the measured ~463.7 GiB')
+    if not ((215 < gib < 235) or (450 < gib < 470)):
+        record(FAIL, 'userdata span', f'{span} LBAs = {gib:.1f} GiB, outside measured 256 GB (~225.5 GiB) or 512 GB (~463.7 GiB)')
     else:
         record(OK, 'userdata span', f'first {ud["first_lba"]:#x} last {ud["last_lba"]:#x} = {gib:.1f} GiB @ {ud["lba_bytes"]} B')
 
