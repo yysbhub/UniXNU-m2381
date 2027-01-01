@@ -10,7 +10,7 @@
   "board": {
     "name": "m2381",
     "dts": "dts/m2381.dts",
-    "dts_sha256": "2d97e9c2393e94af6199fa9dbd7a519e64067b8b88527059a6da94431fe31898",
+    "dts_sha256": "907f4f78eb6b66be25cf6fe275dafe781dfedf09c1aba748f6b33ab9aa347a97",
     "dtsi": "soc/sm8550/dts/sm8550.dtsi",
     "dtsi_sha256": "3e6d53ad38c5d9d00c09c9bf76d8a4764af5efc45f67533a4aea1aeb8e4fb84f",
     "zap_firmware_name": "qcom/sm8550/m2381/a740_zap.mbn",

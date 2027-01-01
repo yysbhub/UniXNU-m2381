@@ -21,7 +21,7 @@ static unsigned ufsSmmuAddressBits(unsigned code)
 // One attempt with a given context bank (counted from the top). The caller falls back to lower banks when this one is held by another stream.
 // `movable`: with a nonzero count, our stream's own entry may be taken off any of that many banks at the top, or its bank be reset.
 template <class Read>
-static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes, Read read, unsigned bankFromTop, unsigned movable = 0)
+static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes, Read read, unsigned bankFromTop, unsigned movable = 0, bool resetLeftover = false)
 {
   UfsSmmuPlan p;
   uint32_t idr0 = read(0x20), idr2 = read(0x28);
@@ -72,7 +72,7 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
   }
   uint32_t sctlr = read((p.pages + p.bank) * 4096);
   const bool leftover = p.reuse && (sctlr || read(0x1000 + 4 * p.bank) != 0x10000 || (read(0x1800 + 4 * p.bank) & ~1U));
-  if (leftover && movable) {
+  if (leftover && resetLeftover) {
     // Stage 1 of an earlier run on a bank that only our stream uses (checked above): reset it.
     p.reuse = false; p.move = true;
   } else if ((sctlr & 1) || leftover) {
@@ -84,17 +84,17 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
 
 // The UFS stream's context bank: the top bank first. A stream mapping left behind by an earlier run (or by another OS that used the SMMU before a
 // warm reset) can still point another stream at that bank; rather than refuse to boot, the next banks down are tried, each held to the same checks
-// (no other valid stream maps it, translation off). When none will do and a dedicated bank was asked for (startFromTop), the banks are gone through
-// once more and our own stream's entry may be moved: a warm reset leaves it on the bank an earlier run took, which that search skips or refuses.
-// Only an unmasked single entry on a bank this search hands out, or on one above it, moves. Any other refusal (a mapping of our stream elsewhere, no
-// free group, unsupported geometry) is final and is reported as the first attempt saw it.
+// (no other valid stream maps it, translation off). When none will do, the banks are gone through once more and an exclusive, unmasked entry of our
+// own stream (whether from an earlier UniXNU run or from handoff firmware such as Meizu m2381 binary UFSDxe leaving SMR2 stream 0x60 -> S2CR2
+// TRANSLATE CBNDX=2) may be moved onto a freshly configured reserved bank without touching its old bank. Any masked, duplicated, or non-translate
+// conflict, or missing free group / unsupported geometry, remains fatal and is reported as the first attempt saw it.
 template <class Read>
 static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Read read, unsigned startFromTop = 0)
 {
   enum {kBankAttempts = 8};
   UfsSmmuPlan first = planUfsSmmuBank(stream, dma, bytes, read, startFromTop);
   if (!first.error) return first;
-  // "conflicting" is retried too: our own stream may already sit on a lower bank from an earlier run that had to fall back.
+  // "conflicting" is retried too: our own stream may already sit on a lower bank from an earlier run or handoff firmware (e.g. m2381 UFSDxe CBNDX=2).
   auto retryable = [](const char *e) {
     return !__builtin_strcmp(e, "reserved context bank already used") || !__builtin_strcmp(e, "reserved context bank not bypass") ||
            !__builtin_strcmp(e, "conflicting UFS stream mapping");
@@ -105,8 +105,9 @@ static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Re
     if (!next.error) return next;
     if (!retryable(next.error)) break;
   }
-  for (unsigned attempt = 0; startFromTop && attempt < kBankAttempts; ++attempt) {
-    UfsSmmuPlan next = planUfsSmmuBank(stream, dma, bytes, read, startFromTop + attempt, startFromTop + kBankAttempts);
+  const bool canMovePass = startFromTop != 0 || !__builtin_strcmp(first.error, "conflicting UFS stream mapping");
+  for (unsigned attempt = 0; canMovePass && attempt < kBankAttempts; ++attempt) {
+    UfsSmmuPlan next = planUfsSmmuBank(stream, dma, bytes, read, startFromTop + attempt, 256U, startFromTop != 0);
     if (!next.error) return next;
     if (!retryable(next.error)) break;
   }

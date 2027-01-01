@@ -22,7 +22,13 @@ int main()
   reset(); r[0x800/4]=0x80000061; r[0xc00/4]=69; r[0x804/4]=0x80000062; r[0xc04/4]=68; r[(128+67)*4096/4]=1; p=plan(); assert(!p.error && p.bank==66);
   reset(); for(unsigned k=0;k<8;++k){r[(0x800+4*k)/4]=0x80000100+k;r[(0xc00+4*k)/4]=69-k;}
   p=plan(); assert(p.error && !__builtin_strcmp(p.error,"reserved context bank already used") && p.bank==69);
-  reset(); r[0x800/4]=0x80000060; r[0xc00/4]=1; assert(plan().error);
+  // Meizu m2381 handoff firmware (binary UFSDxe) leaves an exclusive exact-match
+  // stream 0x60 mapping on CBNDX=2 (SMR2=0x80000060 -> S2CR2=0x00000002): retaken
+  // onto the reserved top bank without touching bank 2.
+  reset(); r[(0x800+4*2)/4]=0x80000060; r[(0xc00+4*2)/4]=2; p=plan();
+  assert(!p.error && !p.reuse && p.move && p.slot==2 && p.bank==69);
+  reset(); r[0x800/4]=0x80000060; r[0xc00/4]=1; p=plan();
+  assert(!p.error && !p.reuse && p.move && p.slot==0 && p.bank==69);
   // Our stream already mapped to the fallback bank by an earlier run (the top bank held by another stream): reused, not refused.
   reset(); r[0x800/4]=0x80000061; r[0xc00/4]=69; r[0x804/4]=0x80000060; r[0xc04/4]=68; r[(0x1000+4*68)/4]=0x10000;
   p=plan(); assert(!p.error && p.reuse && p.bank==68 && p.slot==1);
@@ -152,8 +158,10 @@ int main()
     reset(); leave(5,0x60,66,0x61); assert(settles(5,68));     // a lower bank of ours
     reset(); leave(5,0x60,69,0); leave(6,0x61,68,0); assert(settles(5,67));     // the dedicated bank is taken: the next one
     reset(); leave(5,0x60,68,0); assert(dedicated().reuse);    // nothing to move: reused as before
-    // Still refused: a bank outside the range this driver hands out (firmware or another OS), a masked or a double mapping.
-    reset(); leave(5,0x60,1,0); assert(dedicated().error);
+    // Meizu m2381 UFSDxe handoff (SMR2=0x80000060 -> S2CR2=2) with dedicated bank (startFromTop=1): moved cleanly to bank 68 without touching bank 2.
+    reset(); leave(2,0x60,2,0x61); assert(settles(2,68));
+    assert(rd((128+2)*4096)==0x61);
+    // Still refused: a masked or a double mapping.
     reset(); leave(5,0x60,69,0); r[(0x800+4*5)/4]|=1U<<16; assert(dedicated().error);
     reset(); leave(5,0x60,69,0); leave(6,0x60,69,0); assert(dedicated().error);
     // A bank of another stream that translates is never reset.

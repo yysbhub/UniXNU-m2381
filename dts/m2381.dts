@@ -59,6 +59,18 @@
     };
 };
 
+// The Edge scheduler (zzyf-sheng-amp.patch, __ARM_AMP__=1) requires mandatory
+// cluster-type properties on every CPU node: A510 (cpu0..2) as E cluster,
+// A715/A710/X3 (cpu3..7) as P cluster (matching UniXNU-sheng SM8550 topology).
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "P"; };
+&cpu4 { unixnu,cluster-type = "P"; };
+&cpu5 { unixnu,cluster-type = "P"; };
+&cpu6 { unixnu,cluster-type = "P"; };
+&cpu7 { unixnu,cluster-type = "P"; };
+
 // UFS root is this port's core function: enable the DTSI's ufshc and PHY
 // exports (sheng does the same).
 &ufs { status = "okay"; };
