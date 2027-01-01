@@ -1,0 +1,177 @@
+name: Build iPadOS 27 LTO fileset reference (16K)
+
+# Builds the symbol-bearing Apple-Clang+LTO RELEASE comparison kernel
+# (mach.release.bcm2837.unstripped.noctf, ~17 MiB) for iPadOS 27 (24A446)
+# so local Linux/WSL2 builds achieve exact upstream 24A446 prelink matching
+# with zero regressions against prelink-regression.json.
+# Contains strictly open-source XNU + corecrypto/libpthread/ArmDTPlatform/ArmCpu;
+# zero Apple IPSW bytes and zero proprietary device firmware.
+
+on:
+  push:
+    branches:
+      - feat/upstream-nativemetal
+    paths:
+      - .github/workflows/build-ios27-fileset-ref.yml
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS runner label
+        type: choice
+        options:
+          - avrea-macos-26-8-vcpu
+          - avrea-macos-26-16-vcpu
+          - macos-26
+        default: avrea-macos-26-8-vcpu
+      unixnu_ref:
+        description: UniXNU/UniXNU commit or branch
+        required: true
+        default: "45d3308c932cc32ee3b604900ed4e347a4ba59d1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fileset-ref-ios27-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  build-fileset-ref:
+    runs-on: ${{ inputs.runner || 'avrea-macos-26-8-vcpu' }}
+    timeout-minutes: 90
+    steps:
+      - name: Check out device repository (UniXNU-m2381)
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Check out UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref || '45d3308c932cc32ee3b604900ed4e347a4ba59d1' }}
+          path: unixnu
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Select Xcode 26
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install host build tools
+        run: |
+          brew install dtc llvm lld cmake ninja unifdef
+
+      - name: Build LTO RELEASE fileset reference (m2381 16K 24A446)
+        working-directory: unixnu
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 ./unixnu defconfig m2381_ipados27_defconfig -D ../device
+          python3 - <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path.cwd() / 'scripts'))
+          from unixnu import cli, kernel, patches, toolchain
+          from unixnu.config import Context
+          from unixnu.util import Error, run
+
+          parser = cli.parser()
+          args = parser.parse_args(['build', 'kernel', '-j', '8', '-D', '../device', '--skip-prelink'])
+          ctx = Context(Path.cwd(), args)
+          modules = cli.prepare(ctx, ['kernel'])
+
+          with toolchain.environment(ctx):
+              env = dict(os.environ, ZERO_AR_DATE='1', JOBS='8')
+              env.update(kernel.xnu_env(ctx))
+              env.update(kernel.version_env(modules, ctx))
+              env['UNIXNU_PATCH_LIST'] = str(patches.prepare(ctx, modules, env=env))
+              generated = ctx.tree / 'build/generated'
+              generated.mkdir(parents=True, exist_ok=True)
+              env['UNIXNU_GENERATED_DIR'] = str(generated)
+
+              obj_dir = ctx.tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
+              record = obj_dir / 'osfmk/DEVELOPMENT/startup.o.json'
+              framework = ctx.tree / '.cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A'
+              script = ctx.tree / 'scripts/build-xnu-4k-baseline.sh'
+
+              print('=== Step 1: XNU bootstrap (headers + compile records) ===', flush=True)
+              boot_env = {**env, 'XNU_BOOT_PROGRESS': '0', 'XNU_BOOTSTRAP': '1'}
+              try:
+                  run(['bash', str(script)], cwd=ctx.tree, env=boot_env, log_file=ctx.logs / 'kernel-bootstrap.log')
+              except Error:
+                  if not record.is_file() or not (obj_dir / 'link.filelist').is_file() or not any(
+                      (framework / d / 'kern/clock.h').is_file() for d in ('Headers', 'PrivateHeaders')
+                  ):
+                      raise
+
+              print('=== Step 2: 5 open-source reference archives ===', flush=True)
+              arch_env = dict(env, PATH=kernel.toolchain_path(env.get('PATH')), UNIXNU_DEVICE=str(ctx.device))
+              for label, cmd in [
+                  ('corecrypto', ['python3', str(ctx.tree / 'scripts/build-corecrypto-14.py')]),
+                  ('corecrypto-ns', ['python3', str(ctx.tree / 'scripts/build-corecrypto-14.py'), '--namespace']),
+                  ('ArmDTPlatform', ['python3', str(ctx.tree / 'scripts/build-arm-driver.py'), 'ArmDTPlatform']),
+                  ('ArmCpu', ['python3', str(ctx.tree / 'scripts/build-arm-driver.py'), 'ArmCpu']),
+                  ('libpthread', ['python3', str(ctx.tree / 'scripts/build-libpthread-kernel.py')]),
+              ]:
+                  print(f'  -> {label}', flush=True)
+                  run(cmd, cwd=ctx.tree, env=arch_env, log_file=ctx.logs / f'ref-{label}.log')
+
+              print('=== Step 3: build-fileset-release-reference.py --tree . --lto ===', flush=True)
+              run(['python3', str(ctx.tree / 'scripts/build-fileset-release-reference.py'), '--tree', '.', '--lto'],
+                  cwd=ctx.tree, env=env, log_file=ctx.logs / 'ref-fileset-lto.log')
+
+              ref_dir = ctx.tree / 'build/xnu/fileset-reference'
+              ref_bin = ref_dir / 'mach.release.bcm2837.unstripped.noctf'
+              ref_json = ref_dir / 'mach.release.bcm2837.unstripped.json'
+              assert ref_bin.is_file(), f'Missing {ref_bin}'
+              out_dir = Path.cwd() / 'out-fileset-ref'
+              out_dir.mkdir(parents=True, exist_ok=True)
+              import shutil
+              shutil.copy2(ref_bin, out_dir / ref_bin.name)
+              if ref_json.is_file():
+                  shutil.copy2(ref_json, out_dir / ref_json.name)
+              print(f'DONE: {ref_bin.name} ({ref_bin.stat().st_size} bytes)', flush=True)
+          PY
+          ls -lh out-fileset-ref/
+          shasum -a 256 out-fileset-ref/*
+
+      - name: Upload LTO RELEASE fileset reference
+        uses: actions/upload-artifact@v4
+        with:
+          name: m2381-ios27-fileset-ref-16k
+          path: |
+            unixnu/out-fileset-ref/mach.release.bcm2837.unstripped.noctf
+            unixnu/out-fileset-ref/mach.release.bcm2837.unstripped.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m2381-ios27-fileset-ref-logs
+          path: |
+            unixnu/out/**/logs/*.log
+            unixnu/out/**/tree/build/xnu/fileset-reference/*/lto-build.log
+          if-no-files-found: warn
+          retention-days: 7
