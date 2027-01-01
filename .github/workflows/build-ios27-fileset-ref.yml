@@ -22,7 +22,7 @@ on:
           - avrea-macos-26-8-vcpu
           - avrea-macos-26-16-vcpu
           - macos-26
-        default: avrea-macos-26-8-vcpu
+        default: macos-26
       unixnu_ref:
         description: UniXNU/UniXNU commit or branch
         required: true
@@ -42,7 +42,7 @@ env:
 
 jobs:
   build-fileset-ref:
-    runs-on: ${{ inputs.runner || 'avrea-macos-26-8-vcpu' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 90
     steps:
       - name: Check out device repository (UniXNU-m2381)
