@@ -103,7 +103,7 @@ jobs:
 
       - name: Install build tools & Rust toolchain
         run: |
-          brew install llvm ninja bison pkgconf cmake rustup
+          brew install llvm ninja bison pkgconf cmake rustup glslang
           BISON_PREFIX=$(brew --prefix bison)
           RUSTUP_PREFIX=$(brew --prefix rustup)
           {
