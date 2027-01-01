@@ -10,6 +10,11 @@ name: Build iPadOS 27 Encrypted Data Seed (24A446)
 #   IPSW or Data seed bytes are NEVER uploaded as artifacts.
 
 on:
+  push:
+    branches:
+      - feat/upstream-nativemetal
+    paths:
+      - .github/workflows/build-ios27-data-seed.yml
   workflow_dispatch:
     inputs:
       runner:
@@ -97,7 +102,7 @@ jobs:
         env:
           SEED_PASS: ${{ secrets.UNIXNU_DATA_SEED_PASSPHRASE }}
           DATA_GIB: ${{ inputs.data_gib || '16' }}
-          SKIP_SETUP: ${{ inputs.skip_setup }}
+          SKIP_SETUP: ${{ inputs.skip_setup != '' && inputs.skip_setup || 'true' }}
         run: |
           set -euo pipefail
           mkdir -p work out
