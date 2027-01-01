@@ -1,0 +1,199 @@
+name: Build iPadOS 27 NativeMetal gpuaddon (16K)
+
+# Builds the SM8550-generic arm64e iPadOS 27 (24A446) NativeAdrenoMetal.bundle
+# (16 KiB codesigned) and packs gpuaddon-ios27-16k.bin + CDHash manifest for
+# local WSL payload assembly. Contains zero Apple IPSW bytes and zero device
+# firmware blobs.
+
+on:
+  push:
+    branches:
+      - feat/upstream-nativemetal
+    paths:
+      - .github/workflows/build-ios27-nativemetal.yml
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS runner label
+        type: choice
+        options:
+          - avrea-macos-26-8-vcpu
+          - avrea-macos-26-16-vcpu
+          - macos-26
+        default: avrea-macos-26-8-vcpu
+      pagesize:
+        description: Codesign page size in bytes
+        type: choice
+        options:
+          - "16384"
+          - "4096"
+        default: "16384"
+      unixnu_ref:
+        description: UniXNU/UniXNU commit or branch
+        required: true
+        default: "45d3308c932cc32ee3b604900ed4e347a4ba59d1"
+      nativemetal_ref:
+        description: UniXNU/NativeMetal commit or branch
+        required: true
+        default: "46e522aa14d1ee44737b507b442fb0204e431352"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nativemetal-ios27-${{ github.ref }}-${{ inputs.pagesize || '16384' }}
+  cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  build-gpuaddon:
+    runs-on: ${{ inputs.runner || 'avrea-macos-26-8-vcpu' }}
+    timeout-minutes: 90
+    steps:
+      - name: Check out UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref || '45d3308c932cc32ee3b604900ed4e347a4ba59d1' }}
+          path: unixnu
+          persist-credentials: false
+
+      - name: Initialize ABI header submodules (Adreno740 + GopFramebuffer)
+        working-directory: unixnu
+        run: |
+          git submodule update --init drivers/Adreno740 drivers/GopFramebuffer
+          git -C drivers/Adreno740 checkout 9bf9160945029173f2c64a688f8caed8d74927c5 || true
+          git -C drivers/GopFramebuffer checkout 9c23b508716d5aef18e2cbc319fcb7c8c1e00444 || true
+          ABI_SHA=$(shasum -a 256 drivers/Adreno740/NativeAdrenoABI.h | awk '{print $1}')
+          GOP_SHA=$(shasum -a 256 drivers/GopFramebuffer/NativeGOPWire.h | awk '{print $1}')
+          echo "NativeAdrenoABI.h = $ABI_SHA"
+          echo "NativeGOPWire.h   = $GOP_SHA"
+          test "$ABI_SHA" = "c080c225f3b4de38016eac8742573af1e257bedc7428e8d9fcd0f8e6cb963899"
+          test "$GOP_SHA" = "6e28d74dbf9c4a3df7fcf497e308830b45a7e7fa5d316be13e8af35324d3d3ec"
+
+      - name: Check out UniXNU/NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ inputs.nativemetal_ref || '46e522aa14d1ee44737b507b442fb0204e431352' }}
+          path: unixnu/drivers/NativeMetal
+          persist-credentials: false
+
+      - name: Select Xcode 26
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build tools & Rust toolchain
+        run: |
+          brew install llvm ninja bison pkgconf cmake rustup
+          BISON_PREFIX=$(brew --prefix bison)
+          RUSTUP_PREFIX=$(brew --prefix rustup)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$RUSTUP_PREFIX/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$RUSTUP_PREFIX/bin:$BISON_PREFIX/bin:$PATH"
+          rustup toolchain install stable --profile minimal --component rust-src
+          rustup default stable
+          rustc --version
+          cargo --version
+          bison --version | head -n 1
+          ninja --version
+
+      - name: Build NativeAdrenoMetal.bundle (ios27) and pack gpuaddon.bin
+        working-directory: unixnu
+        env:
+          PAGESIZE: ${{ inputs.pagesize || '16384' }}
+        run: |
+          mkdir -p out-addon
+          python3 scripts/build-native-metal-plugin.py \
+            --target ios27 \
+            --source drivers/NativeMetal \
+            --out build/native-metal-plugin-ios27/NativeAdrenoMetal.bundle \
+            --pagesize "$PAGESIZE" \
+            --no-seed-cache
+
+          ADDON_FILE="out-addon/gpuaddon-ios27-${PAGESIZE}.bin"
+          ADRENO_PLUGIN_DIR="build/native-metal-plugin-ios27" \
+            python3 scripts/make-gpu-addon.py --publish --no-daemon "$ADDON_FILE"
+
+          python3 - "$ADDON_FILE" "build/native-metal-plugin-ios27/NativeAdrenoMetal.bundle" "out-addon/native-metal-ios27-${PAGESIZE}.json" "$PAGESIZE" <<'PY'
+          import hashlib, json, re, subprocess, sys
+          from pathlib import Path
+
+          addon = Path(sys.argv[1])
+          bundle = Path(sys.argv[2])
+          manifest = Path(sys.argv[3])
+          pagesize = int(sys.argv[4])
+
+          cdhashes = []
+          machos = []
+          for p in sorted(bundle.rglob('*')):
+              if not p.is_file():
+                  continue
+              head = p.read_bytes()[:4]
+              if head in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe'):
+                  subprocess.run(['codesign', '--verify', '--strict', str(p)], check=True)
+                  detail = subprocess.run(['codesign', '--display', '--verbose=4', str(p)],
+                                          check=True, capture_output=True, text=True).stderr
+                  m = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.M)
+                  if not m:
+                      raise SystemExit(f'No CDHash found for {p}')
+                  cdhash = m.group(1)
+                  cdhashes.append(cdhash)
+                  machos.append({
+                      'relpath': p.relative_to(bundle).as_posix(),
+                      'bytes': p.stat().st_size,
+                      'sha256': hashlib.sha256(p.read_bytes()).hexdigest(),
+                      'cdhash': cdhash,
+                  })
+
+          if not cdhashes:
+              raise SystemExit('No Mach-O binaries found inside NativeAdrenoMetal.bundle')
+
+          doc = {
+              'target': 'ios27',
+              'pagesize': pagesize,
+              'gpuaddon_file': addon.name,
+              'gpuaddon_bytes': addon.stat().st_size,
+              'gpuaddon_sha256': hashlib.sha256(addon.read_bytes()).hexdigest(),
+              'adreno_abi_sha256': hashlib.sha256(Path('drivers/Adreno740/NativeAdrenoABI.h').read_bytes()).hexdigest(),
+              'gop_wire_sha256': hashlib.sha256(Path('drivers/GopFramebuffer/NativeGOPWire.h').read_bytes()).hexdigest(),
+              'nativemetal_commit': subprocess.check_output(['git', '-C', 'drivers/NativeMetal', 'rev-parse', 'HEAD'], text=True).strip(),
+              'unixnu_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+              'cdhashes': sorted(set(cdhashes)),
+              'machos': machos,
+          }
+          manifest.write_text(json.dumps(doc, indent=2) + '\n')
+          print(json.dumps(doc, indent=2))
+          PY
+
+      - name: Upload gpuaddon artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: m2381-nativemetal-ios27-${{ inputs.pagesize || '16384' }}
+          path: |
+            unixnu/out-addon/gpuaddon-ios27-*.bin
+            unixnu/out-addon/native-metal-ios27-*.json
+            unixnu/build/native-metal-plugin-ios27/NativeAdrenoMetal.bundle
+          if-no-files-found: error
+          retention-days: 14
