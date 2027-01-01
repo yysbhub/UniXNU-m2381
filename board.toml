@@ -58,8 +58,11 @@ page_size = 16384
 #     block size is 4096, read from /sys/class/block/sda/queue — same trap
 #     as nx729j), consistent with the on-device GPT.
 [userdata]
-first_lba = 0x238f68              # 2330472, 4 KiB sectors  [DEVICE]
-last_lba = 0x3a9b3fa              # 61453306, 256 GB unit (225.5 GiB); upstream 512 GB unit was 0x7621ffa [DEVICE]
+# Stage 1 non-destructive dual-boot: dedicated 64.00 GiB GPT partition `linux` (sda23),
+# keeping stock Flyme Android `userdata` (sda22, 161.54 GiB) physically isolated.
+target_partition = "linux"
+first_lba = 0x2a9b400              # 44676096 (sda23 start, 1 MiB aligned on 4 KiB LBAs)
+last_lba = 0x3a9b3fa               # 61453306 (sda23 end, 64.00 GiB)
 lba_bytes = 4096
 # Stage 7 (2026-10-25): launchd exec'd but dyld had no libSystem and no dyld
 # cache — both live in the Cryptex1,SystemOS volume, so the cryptex window
@@ -230,7 +233,7 @@ BUILDID_STRING = "m2381-research"
 volume = "M2381ESP"
 size_mib = 99
 loader = "firmware"
-title = "m2381 first boot: source 4K XNU to console"
+title = "m2381 iPadOS 27 (linux)"
 dram_size = "0x400000000"            # [DEVICE] 16 GiB LPDDR5X
 skip_setup_tool = "scripts/seed-data-skip-setup.py"   # used by --skip-setup
 panic_screen = true
@@ -685,6 +688,12 @@ kernel_args = [
   "usb=1",
 ]
 
+
+[payload.install]
+title = "Init iPadOS 27 Data (1st boot)"
+confirm = "Initialize persistent iPadOS Data on sda23 (linux) from seed?"
+confirm_titles = ["Initialize Data and boot"]
+confirm_args = ["data-reset=1"]
 
 [payload.runtime]
 tool = "scripts/build-boot-runtime.py"
