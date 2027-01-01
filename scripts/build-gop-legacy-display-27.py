@@ -511,6 +511,13 @@ DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or (ROOT / 'kits/sheng').resolve()
 KITS = ROOT / 'kits/sheng'
 board_dir = OUT / 'board'
 board_dir.mkdir(parents=True, exist_ok=True)
+WIFI = Path(os.environ.get('ATH12K_WIFI_DIR') or DEVICE / 'drivers/Ath12kWifi')
+require((WIFI / 'include/nw_abi.h').exists(), f'Ath12kWifi module directory missing at {WIFI}')
+BLUETOOTH = Path(os.environ.get('QCA_BLUETOOTH_DIR') or DEVICE / 'drivers/QcaBluetooth')
+require((BLUETOOTH / 'include/qbt.h').exists(), f'QcaBluetooth module directory missing at {BLUETOOTH}')
+IRIS = Path(os.environ.get('QCOM_IRIS_DIR') or DEVICE / 'drivers/QcomIris')
+require((IRIS / 'include/QcomIrisDevice.h').exists() and (IRIS / 'kernel/VtParavirt.cpp').exists(), f'QcomIris module directory missing at {IRIS}')
+SCRIPTS_DIR = Path(__file__).resolve().parent
 board_objects = []
 
 for stem, extra in [
@@ -520,6 +527,9 @@ for stem, extra in [
     ('ButtonProbe', ()),
     ('ShengSleep', ('-DM2381_NO_LID=1',)),
     ('GpuMemoryPool', ()),
+    ('WifiProbe', ('-I', str(WIFI / 'include'))),
+    ('WifiAwdl', ('-I', str(WIFI / 'include'))),
+    ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
     ('AdspProbe', ()),
     ('BatteryProbe', ()),
     ('ShengPowerPolicy', ()),
@@ -532,7 +542,7 @@ for stem, extra in [
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     board_objects.append(board_dir / (stem + '.o'))
 
-for stem, extra in [('ShengBattery', ('-Oz',)), ('ThermalLevel', ())]:
+for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('ShengBattery', ('-Oz',)), ('ThermalLevel', ())]:
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
          f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
@@ -540,7 +550,7 @@ for stem, extra in [('ShengBattery', ('-Oz',)), ('ThermalLevel', ())]:
     board_objects.append(board_dir / (stem + '.late.o'))
 
 for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p',
-             'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth', 'ShengScm',
+             'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth', 'ShengScm', 'MhiBoot',
              'LegacyDisplaySupport27', 'M2381WeakDefaults'):
     c_extra = ('-Oz',) if stem in ('ShengBattmgr',) else ()
     compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'), extra=c_extra)
@@ -601,11 +611,13 @@ if _diag_src.is_file():
     board_objects.append(board_dir / 'BootDiagDefaults.o')
 
 
-# SM8550 GCC atomic register helper (from UniXNU-sm8550-common Sm8550Platform)
-sm8550_gcc = ROOT / 'kits/Sm8550Platform/Sm8550Gcc.c'
-require(sm8550_gcc.is_file(), f'Sm8550Gcc.c missing at {sm8550_gcc}')
-compile_c(sm8550_gcc, board_dir / 'Sm8550Gcc.o', extra=('-I', str(ROOT / 'kits/Sm8550Platform')))
-board_objects.append(board_dir / 'Sm8550Gcc.o')
+# WCN7850 Wi-Fi (Ath12kWifi) + Bluetooth (QcaBluetooth + Sm8550GeniUart/Sm8550Gcc/Sm8550QupDma)
+board_objects += [Path(line.split(' ', 1)[1]) for line in run(
+    ['python3', SCRIPTS_DIR / 'build-ath12k-wifi.py', WIFI, board_dir / 'ath12k-wifi'],
+    text=True).splitlines() if line.startswith('OBJ ')]
+board_objects += [Path(line.split(' ', 1)[1]) for line in run(
+    ['python3', SCRIPTS_DIR / 'build-qca-bluetooth.py', BLUETOOTH, board_dir / 'qca-bluetooth', '--tree', ROOT],
+    text=True).splitlines() if line.startswith('OBJ ')]
 
 # USB-C DWC3 Device (AppleUSBXDCI) + Host (AppleUSBXHCI) + PMIC GLINK UCSI (QCOM_DWC3_NO_RETIMER=1 for m2381)
 usb_abi = json.loads(Path(__file__).resolve().with_name(f'usb-xdci-{BUILD}.json').read_text())
@@ -756,6 +768,28 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      USB_OUT / 'QcomDwc3.o', usb_late])
 board_objects += [usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'UsbProbe.o']
 
+# SM8550 VPU30 Video Decoder/Encoder (QcomIris + Sm8550VideoCc + Sm8550AppsSmmu + VideoToolbox paravirt host)
+IRIS_OUT = board_dir / 'qcom-iris'
+IRIS_OUT.mkdir(parents=True, exist_ok=True)
+board_objects += [Path(line.split(' ', 1)[1]) for line in run(
+    ['python3', SCRIPTS_DIR / 'build-qcom-iris.py', IRIS, IRIS_OUT / 'c', '--tree', ROOT],
+    text=True).splitlines() if line.startswith('OBJ ')]
+for stem in ('Sm8550VideoCc', 'Sm8550AppsSmmu'):
+    compile_c(ROOT / 'kits/Sm8550Platform' / (stem + '.c'), IRIS_OUT / (stem + '.o'))
+    board_objects.append(IRIS_OUT / (stem + '.o'))
+iris_flags = ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'kernel'), '-I', str(IRIS / 'shim'),
+              '-I', str(IRIS / 'deps/linux/drivers/media/platform/qcom/iris'),
+              '-I', str(ROOT / 'kits/Sm8550Platform'), '-I', str(ROOT / 'kits/ArmSmmu4K'))
+for src in (KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', IRIS / 'kernel/IrisMedia.cpp',
+            IRIS / 'kernel/VtHost.cpp', IRIS / 'kernel/VtParavirt.cpp'):
+    compile_cpp(src, IRIS_OUT / (src.stem + '.o'), iris_flags + ('-Os',))
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
+     IRIS_OUT / 'VtParavirt.o', IRIS_OUT / 'VtParavirt.late.o'])
+board_objects += [IRIS_OUT / 'VideoProbe.o', IRIS_OUT / 'VideoToolboxProbe.o',
+                  IRIS_OUT / 'IrisMedia.o', IRIS_OUT / 'VtHost.o', IRIS_OUT / 'VtParavirt.late.o']
+print('Video: QcomIris VPU30 + VideoToolbox host built')
+
 # Emit shared IOMobileFramebufferLegacy stubs
 asm = OUT / 'original-bindings.S'
 DATA = {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'}
@@ -791,7 +825,7 @@ sources = [
 for name in ('CpuFreqProbe.cpp', 'ThermalProbe.cpp', 'ThermalLevel.cpp', 'GpuMemoryPool.cpp',
              'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuIfpc.h', 'GpuLlcc.h',
              'ShengPowerPolicy.cpp', 'ShengScm.c', 'ShengScm.h', 'DisplayTimingProbe.cpp',
-             'BoardClock.cpp', 'BoardClock.h', 'ButtonProbe.cpp', 'ShengSleep.cpp', 'ShengSleep.h', 'UsbProbe.cpp', 'AdspProbe.cpp', 'BatteryProbe.cpp', 'ShengBattery.cpp', 'LegacyDisplaySupport27.c'):
+             'BoardClock.cpp', 'BoardClock.h', 'ButtonProbe.cpp', 'ShengSleep.cpp', 'ShengSleep.h', 'UsbProbe.cpp', 'VideoProbe.cpp', 'VideoToolboxProbe.cpp', 'WifiProbe.cpp', 'WifiNet.cpp', 'WifiAwdl.cpp', 'BluetoothProbe.cpp', 'MhiBoot.c', 'AdspProbe.cpp', 'BatteryProbe.cpp', 'ShengBattery.cpp', 'LegacyDisplaySupport27.c'):
     p = KITS / name
     if p.is_file():
         sources.append(p)

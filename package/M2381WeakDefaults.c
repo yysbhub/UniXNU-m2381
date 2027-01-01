@@ -35,8 +35,6 @@ W void (*sheng_user_fault_hook)(int, const int64_t *, unsigned) = 0;
 W unsigned int native_pmap_user_mappings(uint32_t ppnum, void **a, uint64_t *b, char *c) {
     (void)ppnum; (void)a; (void)b; (void)c; return 0;
 }
-W bool sm8550_apps_smmu_lock(void) { return false; }
-W void sm8550_apps_smmu_unlock(void) {}
 
 /* Optional DPU9 UBWC / vblank / external display / standby / panel power */
 W bool native_dpu_ubwc_ready(void) { return false; }
@@ -79,7 +77,6 @@ W void sheng_tftp_attach(void) {}
 W void sheng_kb_backlight_apply(uint32_t lvl) { (void)lvl; }
 W void sheng_led_refresh(void) {}
 W void sheng_touch_charger_changed(int on) { (void)on; }
-W void sheng_wifi_awdl_panel_power(int on) { (void)on; }
 
 /* C++ init symbol weak stub for optional ShengExternalDisplay */
 __asm__(
@@ -91,8 +88,6 @@ __asm__(
 );
 
 /* Optional sleep/quiesce hooks for peripherals not yet built on m2381 (referenced weak_import by ShengSleep/ButtonProbe) */
-W void sheng_wifi_awdl_sleep_quiesce(void) {}
-W void sheng_wifi_sleep_radio(int sleeping) { (void)sleeping; }
 W void sheng_display_standby_sleep_quiesce(void) {}
 W void sheng_display_standby_wake_async(void) {}
 W void sheng_backlight_reconcile_wake(uint32_t wake_gen) { (void)wake_gen; }

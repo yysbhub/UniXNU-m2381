@@ -678,8 +678,9 @@ kernel_args = [
   # - buttons=1: PMK8550 PON (Power + VolDown) + PM8550 GPIO6 (VolUp), SPMI SPI 481 (stock-fdt.dts exact match).
   # - usb=1: SM8550 DWC3 xDCI/xHCI + eUSB2 PHY + PMIC GLINK UCSI (compiled with QCOM_DWC3_NO_RETIMER=1;
   #   never touches i2c@a80000 0x28 NXP NFC or Xiaomi GPIO 7/11).
-  # - BoardClock (board-clock=<bits>) and ShengSleep (platform-sleep=1, TZ-safe reserved GPIOs 32..39, no lid)
-  #   are compiled in and self-gated for incremental bringup.
+  # - BoardClock (board-clock=<bits>), ShengSleep (platform-sleep=1, TZ-safe reserved GPIOs 32..39, no lid),
+  #   QcomIris VPU30 (video=1, vpu30_4v.mbn), QcaBluetooth (bluetooth=1, WCN7850 UART 0x898000 GPIOs 79/81/82),
+  #   and Ath12kWifi (wifi=5, WCN7850 PCIe0 GPIOs 80/94/96) are compiled in and self-gated for incremental bringup.
   "buttons=1",
   "usb=1",
 ]
