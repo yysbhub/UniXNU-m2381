@@ -1,0 +1,9 @@
+[submodule "drivers/QcomIris"]
+	path = drivers/QcomIris
+	url = https://github.com/UniXNU/QcomIris.git
+[submodule "drivers/QcaBluetooth"]
+	path = drivers/QcaBluetooth
+	url = https://github.com/UniXNU/QcaBluetooth.git
+[submodule "drivers/Ath12kWifi"]
+	path = drivers/Ath12kWifi
+	url = https://github.com/UniXNU/Ath12kWifi.git

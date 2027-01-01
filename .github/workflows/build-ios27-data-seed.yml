@@ -94,9 +94,10 @@ jobs:
           test -x /usr/bin/aea
           command -v openssl
           if ! command -v ipsw >/dev/null 2>&1; then
-            brew install blacktop/tap/ipsw
+            brew install --formula blacktop/tap/ipsw
           fi
-          ipsw --version
+          ipsw version
+          openssl version
 
       - name: Fetch 24A446 OS DMG, build APFS Data seed, encrypt, and wipe plaintext
         env:
@@ -130,6 +131,7 @@ jobs:
               def __init__(self):
                   self.tree = unixnu
                   self.out = work / "out"
+                  self.out_root = self.out
                   self.work = work / "work"
                   self.logs = work / "logs"
                   self.out.mkdir(parents=True, exist_ok=True)
@@ -141,6 +143,8 @@ jobs:
                       "root": profile.get("root", {}),
                   }
                   self.args = type("Args", (), {"ipsw": None})()
+              def option_text(self, *a, **kw):
+                  return None
 
           ctx = MiniCtx()
           print("Fetching and decrypting 24A446 OS DMG via Apple CDN + /usr/bin/aea...", flush=True)
