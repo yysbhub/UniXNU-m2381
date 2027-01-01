@@ -1,0 +1,228 @@
+name: Build iPadOS 27 Encrypted Data Seed (24A446)
+
+# Generates a first-install APFS Data seed (data-24A446.dbr) for iPadOS 27.0.1
+# (24A446) on macOS 26 using Apple /usr/bin/aea + UniXNU scripts/make-data-seed.py,
+# then encrypts it with AES-256-CBC (PBKDF2 600k) before uploading.
+#
+# SECURITY GATE (public repository):
+#   This workflow refuses to run unless repository secret
+#   UNIXNU_DATA_SEED_PASSPHRASE (>= 16 chars) is configured. Unencrypted Apple
+#   IPSW or Data seed bytes are NEVER uploaded as artifacts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS 26 runner label
+        type: choice
+        options:
+          - macos-26
+          - avrea-macos-26-8-vcpu
+          - avrea-macos-26-16-vcpu
+        default: macos-26
+      data_gib:
+        description: Persistent APFS Data target size in GiB (must fit inside sda23 linux minus root image & 1 GiB log reserve)
+        type: choice
+        options:
+          - "16"
+          - "32"
+          - "48"
+        default: "16"
+      skip_setup:
+        description: Pre-populate Setup Assistant skip & framebuffer preferences (--skip-setup)
+        type: boolean
+        default: true
+      unixnu_ref:
+        description: UniXNU/UniXNU commit or branch
+        required: true
+        default: "45d3308c932cc32ee3b604900ed4e347a4ba59d1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: data-seed-24A446-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  build-encrypted-data-seed:
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 90
+    steps:
+      - name: Enforce mandatory encryption passphrase secret
+        env:
+          SEED_PASS: ${{ secrets.UNIXNU_DATA_SEED_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SEED_PASS}" ]; then
+            echo "::error::Secret UNIXNU_DATA_SEED_PASSPHRASE is not set. Refusing to build or upload Apple-derived Data seed on a public repository."
+            exit 1
+          fi
+          if [ "${#SEED_PASS}" -lt 16 ]; then
+            echo "::error::Secret UNIXNU_DATA_SEED_PASSPHRASE must be at least 16 characters long."
+            exit 1
+          fi
+          echo "Passphrase secret validated (length >= 16; value masked)."
+
+      - name: Check out UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref || '45d3308c932cc32ee3b604900ed4e347a4ba59d1' }}
+          path: unixnu
+          persist-credentials: false
+
+      - name: Initialize DarwinBoot submodule (packed_ramdisk.py)
+        working-directory: unixnu
+        run: |
+          git submodule update --init drivers/DarwinBoot
+
+      - name: Check macOS toolchain and install blacktop/ipsw
+        run: |
+          set -euo pipefail
+          sw_vers
+          test -x /usr/bin/aea
+          command -v openssl
+          if ! command -v ipsw >/dev/null 2>&1; then
+            brew install blacktop/tap/ipsw
+          fi
+          ipsw --version
+
+      - name: Fetch 24A446 OS DMG, build APFS Data seed, encrypt, and wipe plaintext
+        env:
+          SEED_PASS: ${{ secrets.UNIXNU_DATA_SEED_PASSPHRASE }}
+          DATA_GIB: ${{ inputs.data_gib || '16' }}
+          SKIP_SETUP: ${{ inputs.skip_setup }}
+        run: |
+          set -euo pipefail
+          mkdir -p work out
+          WORK_DIR="$(pwd)/work"
+          OUT_DIR="$(pwd)/out"
+          UNIXNU_DIR="$(pwd)/unixnu"
+
+          python3 - "$UNIXNU_DIR" "$WORK_DIR" "$OUT_DIR" "$DATA_GIB" "$SKIP_SETUP" <<'PY'
+          import hashlib, json, plistlib, shutil, subprocess, sys, tomllib
+          from pathlib import Path
+
+          unixnu = Path(sys.argv[1]).resolve()
+          work = Path(sys.argv[2]).resolve()
+          out = Path(sys.argv[3]).resolve()
+          data_gib = int(sys.argv[4])
+          skip_setup = sys.argv[5].lower() == "true"
+
+          sys.path.insert(0, str(unixnu / "scripts"))
+          from unixnu.ipsw import Ipsw
+          from unixnu.runtime import seed_uuid
+
+          profile = tomllib.loads((unixnu / "profiles/os/ipados-27.0.1-24A446/profile.toml").read_text())
+
+          class MiniCtx:
+              def __init__(self):
+                  self.tree = unixnu
+                  self.out = work / "out"
+                  self.work = work / "work"
+                  self.logs = work / "logs"
+                  self.out.mkdir(parents=True, exist_ok=True)
+                  self.work.mkdir(parents=True, exist_ok=True)
+                  self.logs.mkdir(parents=True, exist_ok=True)
+                  self.board = {
+                      "ipsw": profile["ipsw"],
+                      "userdata": profile.get("userdata", {}),
+                      "root": profile.get("root", {}),
+                  }
+                  self.args = type("Args", (), {"ipsw": None})()
+
+          ctx = MiniCtx()
+          print("Fetching and decrypting 24A446 OS DMG via Apple CDN + /usr/bin/aea...", flush=True)
+          os_dmg = Ipsw(ctx).disk_image("OS")
+          print(f"Decrypted OS DMG ready: {os_dmg.name} ({os_dmg.stat().st_size} bytes)", flush=True)
+
+          mount_dir = work / "os-mount"
+          mount_dir.mkdir(parents=True, exist_ok=True)
+          attached = plistlib.loads(subprocess.check_output(
+              ["hdiutil", "attach", "-readonly", "-nobrowse", "-noverify", "-nomount", "-plist", str(os_dmg)]
+          ))
+          volume = next(
+              (item.get("dev-entry") for item in attached.get("system-entities", [])
+               if item.get("potentially-mountable") and item.get("dev-entry")),
+              None,
+          )
+          device = attached["system-entities"][0]["dev-entry"]
+          if not volume:
+              subprocess.run(["hdiutil", "detach", device, "-force"], check=False)
+              raise SystemExit("No mountable APFS volume in 24A446 OS DMG")
+
+          seed_plain = work / "data-24A446.dbr"
+          try:
+              subprocess.run(["diskutil", "mount", "readOnly", "-mountPoint", str(mount_dir), str(volume)], check=True)
+              cmd = [
+                  sys.executable,
+                  str(unixnu / "scripts/make-data-seed.py"),
+                  str(mount_dir),
+                  str(seed_plain),
+                  "--gib", str(data_gib),
+                  "--build", "24A446",
+              ]
+              if skip_setup:
+                  cmd.append("--skip-setup")
+              print("Running make-data-seed.py...", flush=True)
+              subprocess.run(cmd, cwd=unixnu, check=True)
+          finally:
+              subprocess.run(["diskutil", "unmount", str(mount_dir), "force"], check=False)
+              subprocess.run(["hdiutil", "detach", device, "-force"], check=False)
+
+          vol_uuid = seed_uuid(unixnu, seed_plain)
+          plain_sha = hashlib.sha256(seed_plain.read_bytes()).hexdigest()
+          plain_bytes = seed_plain.stat().st_size
+
+          seed_enc = out / "data-24A446.dbr.enc"
+          subprocess.run([
+              "openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "600000", "-salt",
+              "-in", str(seed_plain),
+              "-out", str(seed_enc),
+              "-pass", "env:SEED_PASS",
+          ], check=True)
+          enc_sha = hashlib.sha256(seed_enc.read_bytes()).hexdigest()
+          enc_bytes = seed_enc.stat().st_size
+
+          # Wipe plaintext seed and decrypted OS DMG before artifact upload
+          seed_plain.unlink(missing_ok=True)
+          shutil.rmtree(work / "out", ignore_errors=True)
+
+          meta = {
+              "build": "24A446",
+              "data_gib": data_gib,
+              "skip_setup": skip_setup,
+              "apfs_volume_uuid": vol_uuid,
+              "plaintext_bytes": plain_bytes,
+              "plaintext_sha256": plain_sha,
+              "encrypted_file": seed_enc.name,
+              "encrypted_bytes": enc_bytes,
+              "encrypted_sha256": enc_sha,
+              "cipher": "aes-256-cbc",
+              "kdf": "pbkdf2",
+              "pbkdf2_iter": 600000,
+              "decrypt_hint": "openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in data-24A446.dbr.enc -out data-24A446.dbr",
+          }
+          (out / "data-seed-meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+          print(json.dumps(meta, indent=2), flush=True)
+          PY
+
+          test -f "$OUT_DIR/data-24A446.dbr.enc"
+          test ! -f "$WORK_DIR/data-24A446.dbr"
+          ls -lh "$OUT_DIR"
+
+      - name: Upload encrypted Data seed artifact (3-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: m2381-data-seed-24A446-enc
+          path: |
+            out/data-24A446.dbr.enc
+            out/data-seed-meta.json
+          retention-days: 3
+          if-no-files-found: error
