@@ -674,6 +674,14 @@ kernel_args = [
   # [adsp] st=ready; B1 charging bits visible; B2 regression sentinels.
   "adsp=2",
   "battery=1",
+  # Verified SM8550 hardware peripherals aligned with upstream UniXNU-sheng:
+  # - buttons=1: PMK8550 PON (Power + VolDown) + PM8550 GPIO6 (VolUp), SPMI SPI 481 (stock-fdt.dts exact match).
+  # - usb=1: SM8550 DWC3 xDCI/xHCI + eUSB2 PHY + PMIC GLINK UCSI (compiled with QCOM_DWC3_NO_RETIMER=1;
+  #   never touches i2c@a80000 0x28 NXP NFC or Xiaomi GPIO 7/11).
+  # - BoardClock (board-clock=<bits>) and ShengSleep (platform-sleep=1, TZ-safe reserved GPIOs 32..39, no lid)
+  #   are compiled in and self-gated for incremental bringup.
+  "buttons=1",
+  "usb=1",
 ]
 
 
@@ -734,3 +742,63 @@ vmm-present = 1
 
 [adt.chosen.u32]
 "kernel-ctrr-to-be-enabled" = 0
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+home-button-type = 2
+
+[os_overrides."ipados-27.0.1-24A446".kernel.prelink]
+# The iPadOS 27 profile roots plus Apple USB Device (xDCI / DeviceMux) and USB Host (xHCI / Hub / HID / MassStorage)
+# required by QcomDwc3 (usb=1). Exclude AppleOnboardSerial and AppleSMC (only referenced via OSDynamicCast).
+roots = [
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+  "com.apple.driver.AppleARMPlatform",
+  "com.apple.driver.AppleARMWatchdogTimer",
+  "com.apple.driver.AppleAudioClockLibs",
+  "com.apple.driver.AppleEffaceableStorage",
+  "com.apple.driver.AppleIISController",
+  "com.apple.driver.AppleM2ScalerCSCDriver",
+  "com.apple.driver.AppleMobileFileIntegrity",
+  "com.apple.driver.ApplePMGR",
+  "com.apple.driver.IODARTFamily",
+  "com.apple.filesystems.apfs",
+  "com.apple.iokit.CoreAnalyticsFamily",
+  "com.apple.iokit.IOAVFamily",
+  "com.apple.iokit.IOAudio2Family",
+  "com.apple.iokit.IOCECFamily",
+  "com.apple.iokit.IOCryptoAcceleratorFamily",
+  "com.apple.iokit.IOGPUFamily",
+  "com.apple.iokit.IOHDCPFamily",
+  "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOReportFamily",
+  "com.apple.iokit.IOSlowAdaptiveClockingFamily",
+  "com.apple.iokit.IOStorageFamily",
+  "com.apple.iokit.IOSurface",
+  "com.apple.kec.Libm",
+  "com.apple.kec.corecrypto",
+  "com.apple.kext.AppleMatch",
+  "com.apple.kext.CoreTrust",
+  "com.apple.security.AppleImage4",
+  "com.apple.security.sandbox",
+  "com.apple.iokit.IOHIDFamily",
+  "com.apple.iokit.IOHIDEventDriver",
+  "com.apple.iokit.IOUSBDeviceFamily",
+  "com.apple.driver.AppleUSBXDCI",
+  "com.apple.driver.AppleUSBDeviceMux",
+  "com.apple.iokit.IOUSBHostFamily",
+  "com.apple.driver.usb.AppleUSBXHCI",
+  "com.apple.driver.usb.AppleUSBHub",
+  "com.apple.driver.usb.AppleUSBHostCompositeDevice",
+  "com.apple.driver.usb.IOUSBHostHIDDevice",
+  "com.apple.iokit.IOUSBMassStorageDriver",
+  "com.apple.iokit.IOSCSIArchitectureModelFamily",
+  "com.apple.iokit.IOSCSIBlockCommandsDevice",
+  "!com.apple.driver.AppleOnboardSerial",
+  "!com.apple.driver.AppleSMC",
+]

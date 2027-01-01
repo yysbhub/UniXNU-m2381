@@ -62,13 +62,6 @@ W void sheng_display_standby_wait_awake(void) {}
 W int sheng_panel_power_control(int set, int val) { (void)set; (void)val; return -1; }
 
 /* Optional USB-C / UCSI / DP AltMode */
-W int qcom_ucsi_connection(void) { return 0; }
-W int qcom_ucsi_data_host(void) { return 0; }
-W bool qcom_ucsi_polling(void) { return false; }
-W void qcom_ucsi_receive(const void *p, uint32_t n) { (void)p; (void)n; }
-W void qcom_ucsi_request_data_host(bool on) { (void)on; }
-W void qcom_ucsi_start(void) {}
-W void qcom_ucsi_tick(void) {}
 W bool sheng_dp_altmode_is_acked(void) { return false; }
 W void sheng_dp_altmode_note_sent(void) {}
 W void sheng_dp_altmode_receive(const void *p, uint32_t n) { (void)p; (void)n; }
@@ -78,7 +71,6 @@ W int sheng_dp_control(int set, int val) { (void)set; (void)val; return -1; }
 W bool sheng_dp_is_active(void) { return false; }
 
 /* Optional peripherals: buttons, ALS, FastRPC, TFTP, backlight, keyboard, LED, Wi-Fi, touch charger */
-W void native_buttons_set_sink(void (*cb)(void *, uint32_t), void *ctx) { (void)cb; (void)ctx; }
 W void sheng_als_attach(void) {}
 W volatile uint32_t sheng_als_enabled = 0;
 W void sheng_backlight_policy_refresh(void) {}
@@ -97,4 +89,16 @@ __asm__(
     "__GLOBAL__sub_I_ShengExternalDisplay.cpp:\n"
     "  ret\n"
 );
-W void qcom_dwc3_vbus(int on) { (void)on; }
+
+/* Optional sleep/quiesce hooks for peripherals not yet built on m2381 (referenced weak_import by ShengSleep/ButtonProbe) */
+W void sheng_wifi_awdl_sleep_quiesce(void) {}
+W void sheng_wifi_sleep_radio(int sleeping) { (void)sleeping; }
+W void sheng_display_standby_sleep_quiesce(void) {}
+W void sheng_display_standby_wake_async(void) {}
+W void sheng_backlight_reconcile_wake(uint32_t wake_gen) { (void)wake_gen; }
+W void sheng_keyboard_blank_changed(void) {}
+W void sheng_dp_sleep_quiesce(void) {}
+W void sheng_dp_sleep_wake(void) {}
+W void sheng_led_probe(void) {}
+W volatile uint32_t native_backlight_bl_en[6] = {0};
+W volatile int32_t native_keyboard_stats[17] = {0};

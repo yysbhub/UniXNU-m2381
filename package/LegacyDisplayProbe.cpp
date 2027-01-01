@@ -540,8 +540,12 @@ extern "C" void sheng_thermal_probe(void) __attribute__((weak_import));
 extern "C" void sheng_thermal_level_probe(void) __attribute__((weak_import));
 extern "C" void sheng_gpu_pool_probe(void) __attribute__((weak_import));
 extern void sheng_gpu_power_probe(void);
+extern "C" void sheng_board_clock_probe(void) __attribute__((weak_import));
+extern "C" void sheng_usb_probe(void) __attribute__((weak_import));
 extern void sheng_adsp_probe(void);
 extern void sheng_battery_probe(void);
+extern "C" void sheng_buttons_probe(void) __attribute__((weak_import));
+extern "C" void sheng_sleep_probe(void) __attribute__((weak_import));
 extern void sheng_dpu_probe(void);
 extern "C" int sheng_ext_display_attach(void) {
     if (activeExternalDisplay) return 0;
@@ -675,10 +679,14 @@ void native_legacy_display_late_probe(void) {
     sheng_cpufreq_probe();
     if (&sheng_thermal_probe) sheng_thermal_probe();
     if (&sheng_thermal_level_probe) sheng_thermal_level_probe();
+    if (&sheng_board_clock_probe) sheng_board_clock_probe();
     if (&sheng_gpu_pool_probe) sheng_gpu_pool_probe();
     sheng_gpu_power_probe();
+    if (&sheng_usb_probe) sheng_usb_probe();
     sheng_adsp_probe();
     sheng_battery_probe();
+    if (&sheng_buttons_probe) sheng_buttons_probe();
+    if (&sheng_sleep_probe) sheng_sleep_probe();
     sheng_dpu_probe();
     if (&native_hid_input_probe) native_hid_input_probe();
     if (&native_goodix_touch_probe) native_goodix_touch_probe();
