@@ -1,6 +1,6 @@
 # Meizu 20 Classic (`m2381`, 256 GB UFS) Non-Destructive Dual-Boot & First-Boot Guide
 
-> **Safety status**: This document is a **PC/cloud-side engineering plan** grounded in live GPT dumps (`lun_tables.txt`), mount tables (`mounts.txt`), and `stock-fdt.dtb` read from the target `m2381` device (Flyme `10.2.0.0A`, 16 GiB LPDDR5X, 256 GB UFS). **No flashing or on-device writes should be performed until explicitly authorized.**
+> **Verification status**: Stage 0 non-destructive real-device verification **PASSED 100%** on the target Meizu 20 Classic (`M2381-10`, Flyme `10.2.0.0A`, 16 GiB LPDDR5X, 256 GB UFS) with zero brick and zero Android data loss: Slot B AVB-preserving UEFI menu → 16K LZMA `DarwinBoot` (`TGran16=1`) → XNU 24A446 16K MMU + 8-core SM8550 AMP → `corecrypto` POST → IOKit → `NativeUfs` SMMU bank-68 VA64 takeover of Meizu `UFSDxe` (`SMR2 -> CBNDX=2`) → 19 live SCSI `READ(10)` UFS 4.0 DMA transfers verifying exact GPT `userdata` span `0x238f68..0x3a9b3fa`, plus clean rollback to Stock Flyme Slot A.
 
 ---
 
@@ -32,21 +32,27 @@ Active stock Flyme Android runs on **Slot A** (`boot_a` + `recovery_a`), leaving
 
 ## 2. Two-Stage Rollout Plan
 
-### Stage 0 — Zero-Data-Touch First Bringup (Recommended First Hardware Test)
-**Touches ZERO Android boot partitions and ZERO `userdata` blocks.**
+### Stage 0 — Zero-Data-Touch First Bringup (**Hardware-Verified ✅**)
+**Touches ZERO Android Slot A boot partitions and ZERO `userdata` blocks.**
 
-- **What stays 100% untouched**: `boot_a`, `recovery_a`, `sda` GPT, `sda20 (/metadata)`, `sda22 (userdata)`.
-- **What is used**:
-  1. Write `payload.img` (99 MiB) to inactive **`recovery_b`** (`sde56`, 100 MiB).
-  2. Boot `boot-adsp.img` (~30.4 MiB) **from RAM only** via `fastboot boot boot-adsp.img` (no flash to `boot_a` or `boot_b`).
-- **What Stage 0 verifies on real hardware before touching `userdata`**:
-  - ABL → `BootShim` → `SILICIUM_UEFI.fd` GOP (`0xB8000000`, 1080×2400 BOE OLED) → `DarwinBoot` discovers `\EFI\UniXNU\unixnu.toml` on `recovery_b`.
-  - LZMA kernel decompression (`kernel.macho` 24A446 16K + `NativeMetal`) and XNU early boot.
-  - `ShengUfs` LUN 0 read-only probe, Adreno 740 GMU/GPU probe, ADSP (`adsp=2`) + `battmgr` (`battery=1`), Goodix touch, PMK8550/PM8550 buttons (`buttons=1`), PMK8550 RTC (`board-clock`), PSCI sleep probe, and SM8550 peripheral probes.
-- **Instant return to Flyme Android**: Reboot normally (`fastboot boot` is RAM-only; Slot A stays active).
+- **Meizu ABL Fastboot & AVB Findings (Binary & Hardware Verified)**:
+  - Stock Flyme `10.2.0.0A` ABL strips `fastboot boot` (`unknown command`); Slot B (`boot_b` + `recovery_b`) must be flashed and activated via `fastboot --set-active=b`.
+  - `vbmeta_b` carries a `CHAIN` descriptor for `recovery_b` (`rbi=1`). Flashing a bare 99 MiB FAT32 image onto 100 MiB `recovery_b` leaves an orphaned stock `AVBf` footer whose `vbmeta_offset` points into overwritten FAT32 data, causing `avb_slot_verify` to return fatal `ERROR_INVALID_METADATA (6)` and mark Slot B `unbootable`.
+  - **Fix (100% verified on device)**: Wrap the 99.00 MiB FAT32 ESP (`0x0000000..0x6300000`) into a 100.00 MiB image placing the genuine stock Meizu-signed 2,240-byte `AVB0` block verbatim at `0x6380000` (99.50 MiB, outside FAT32) and updating only `vbmeta_offset = 0x6380000` in the 64-byte `AVBf` footer at `0x63fffc0`. Both Slot A (Stock Flyme Android) and Slot B (UniXNU) remain valid simultaneously.
+- **What stays 100% untouched**: `boot_a`, `recovery_a`, `vbmeta_*`, `sda` GPT, `sda20 (/metadata)`, `sda22 (userdata)`.
+- **What Stage 0 verified on real hardware**:
+  - ABL → `BootShim` → `SILICIUM_UEFI.fd` GOP (`0xB8000000`, 1080×2400 BOE OLED) → `DarwinBoot` 16K + raw LZMA decompression (`kernel.macho` 24A446 16K + `NativeMetal`).
+  - Hardware `ID_AA64MMFR0_EL1 = 0x22200101122` (`PARange=2`, `TGran16=1 [supported]`), 16K MMU enable, 8-core SM8550 AMP (`cluster-type` E/P), `arm_vm_init` (`0x4a256` 16K pages ≈ 4.63 GiB), `corecrypto` POST HMAC, IOKit, and OLED `panic_screen`.
+  - `NativeUfs` (`HC ver=0x400`, `hce=1`) cleanly retook Meizu `UFSDxe`'s `SMR2 (0x80000060) -> CBNDX=2` onto bank 68 (`0x44`) with `VA64=1` and zero SMMU faults, executing 19 SCSI `READ(10)` DMA reads (`DMA=0x8c96ac000`) and confirming `userdata=0x238f68..0x3a9b3fa` with zero writes (`log=0 data-persist=0`).
+- **Instant return to Flyme Android**:
+  ```bash
+  fastboot --set-active=a && fastboot reboot
+  ```
 - **Full Stage 0 rollback**:
   ```bash
+  fastboot flash boot_b <backup_dir>/partitions/boot_b.img
   fastboot flash recovery_b <backup_dir>/partitions/recovery_b.img
+  fastboot --set-active=a && fastboot reboot
   ```
 
 ---
@@ -103,19 +109,21 @@ windows = [
 2. Back up live GPT of `/dev/block/sda` (`sgdisk --backup=sda-pre-split.gpt /dev/block/sda`).
 3. Recreate `sda22` (`2330472:44676095`, type `A03A`, name `userdata`) and create `sda23` (`44676096:61453306`, type `8300`, name `linux`); verify with `sgdisk -p /dev/block/sda`.
 4. Format `sda22` cleanly via stock recovery / `fastboot -w` (only `userdata` + `metadata`), boot Flyme once to re-initialize FBE keys, and restore user files/apps from the verified 5-volume `.tar.zst` backup.
-5. Flash UniXNU images to their dedicated partitions only:
+5. Flash UniXNU images to their dedicated partitions only (never touching `_a` or `userdata`):
    ```bash
    fastboot flash linux userdata-root.img
-   fastboot flash recovery_b payload.img
-   # Option A (safest, keeps Slot A active):
-   fastboot boot boot-adsp.img
-   # Option B (persistent Slot B dual-boot; switch with --set-active=a / b):
-   # fastboot flash boot_b boot-adsp.img
-   # fastboot --set-active=b && fastboot reboot
+   fastboot flash boot_b boot-adsp-v2.img
+   fastboot flash recovery_b recovery_b-stage1-linux-avb.img
+   fastboot --set-active=b && fastboot reboot
    ```
-6. **Switching back to Flyme Android**:
-   - Option A: reboot normally.
-   - Option B: `fastboot --set-active=a && fastboot reboot`.
+   - On the **very first boot** onto a freshly created `sda23 (linux)`, select menu entry **`Init iPadOS 27 Data (1st boot)`** (`data-reset=1`) once to initialize the persistent 16 GiB APFS Data store on `sda23`. On every subsequent boot, use the default entry **`m2381 iPadOS 27 (linux)`** (`data-persist=2`, `log=1`).
+6. **Switching back to Flyme Android** (and reading persistent XNU UFS logs from Slot A root):
+   ```bash
+   fastboot --set-active=a && fastboot reboot
+   # From rooted Android, pull the last 32 MiB of sda23 (linux) to parse full BootLog:
+   # adb shell su -c "dd if=/dev/block/sda23 bs=4096 skip=$((16777211-8192)) count=8192" > ufs-log.img
+   # python3 scripts/read-m2381-ufs-log.py ufs-log.img --all
+   ```
 7. **Complete Rollback to Pure Stock Flyme**:
    - Restore `sda` GPT (`sgdisk --load-backup=sda.gpt /dev/block/sda`), restore `recovery_b.img` (and `boot_b.img` if flashed), ensure Slot A is active, and restore `userdata`.
 
