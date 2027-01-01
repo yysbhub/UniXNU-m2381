@@ -682,6 +682,7 @@ tool = "scripts/build-boot-runtime.py"
 target = "ios27"
 build = "24A446"
 gpu_backend = "native"
+apple_auth_compat = false
 data_gib = 16
 skip_setup = true
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
@@ -726,3 +727,10 @@ unique_chip_id = "required"          # the platform seed is not stored in any re
 # family's validator refuses (90/91 swaps rejected, reason 4, black screen -
 # R139-CARD verdict; the same leftover also painted r140's run). The way back
 # is the validator's format face, not the identity.
+
+[adt.defaults.u32]
+vmm-present = 1
+"kern.maxvnodes" = 32768
+
+[adt.chosen.u32]
+"kernel-ctrr-to-be-enabled" = 0
