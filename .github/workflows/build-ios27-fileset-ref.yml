@@ -86,7 +86,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python3 ./unixnu defconfig m2381_ipados27_defconfig -D ../device
+          python3 ./unixnu defconfig m2381_defconfig -D ../device
           python3 - <<'PY'
           import os, subprocess, sys
           from pathlib import Path
@@ -97,7 +97,7 @@ jobs:
 
           parser = cli.parser()
           args = parser.parse_args(['build', 'kernel', '-j', '8', '-D', '../device', '--skip-prelink'])
-          ctx = Context(Path.cwd(), args)
+          ctx = Context(args)
           modules = cli.prepare(ctx, ['kernel'])
 
           with toolchain.environment(ctx):
