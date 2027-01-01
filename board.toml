@@ -153,7 +153,7 @@ archives = [
   "component:AppleKeyStoreState",
   "build-gop-legacy-display-27.py",
   "build-goodix-touch.py",
-  # Enable for full prelink pass: "build-fileset-release-reference.py --tree . --lto",
+  "build-fileset-release-reference.py --tree . --lto",
 ]
 # [kernel.prelink] is inherited from the OS profile (ipados-27.0.1-24A446):
 # tool kits/XnuPrelink/emit_prelink.py (the kits/XnuPrelink vendored copy of
