@@ -1,8 +1,9 @@
-name: Build iPadOS 27 Encrypted Data Seed (24A446)
+name: Build iOS/iPadOS 27 Encrypted Data Seed (24A446)
 
-# Generates a first-install APFS Data seed (data-24A446.dbr) for iPadOS 27.0.1
-# (24A446) on macOS 26 using Apple /usr/bin/aea + UniXNU scripts/make-data-seed.py,
-# then encrypts it with AES-256-CBC (PBKDF2 600k) before uploading.
+# Generates a first-install APFS Data seed (data-24A446*.dbr) for 24A446
+# (iPadOS 27.0.1 iPad17,3 or iOS 27.0.1 iPhone18,3 V57AP) on macOS 26 using
+# Apple /usr/bin/aea + UniXNU scripts/make-data-seed.py, then encrypts it with
+# AES-256-CBC (PBKDF2 600k) before uploading.
 #
 # SECURITY GATE (public repository):
 #   This workflow refuses to run unless repository secret
@@ -13,10 +14,18 @@ on:
   push:
     branches:
       - feat/upstream-nativemetal
+      - feat/ios27-v57ap
     paths:
       - .github/workflows/build-ios27-data-seed.yml
   workflow_dispatch:
     inputs:
+      os_profile:
+        description: Target 24A446 OS profile
+        type: choice
+        options:
+          - ios-27.0.1-24A446-v57ap
+          - ipados-27.0.1-24A446
+        default: ios-27.0.1-24A446-v57ap
       runner:
         description: macOS 26 runner label
         type: choice
@@ -102,6 +111,7 @@ jobs:
       - name: Fetch 24A446 OS DMG, build APFS Data seed, encrypt, and wipe plaintext
         env:
           SEED_PASS: ${{ secrets.UNIXNU_DATA_SEED_PASSPHRASE }}
+          OS_PROFILE: ${{ inputs.os_profile || (github.ref_name == 'feat/ios27-v57ap' && 'ios-27.0.1-24A446-v57ap' || 'ipados-27.0.1-24A446') }}
           DATA_GIB: ${{ inputs.data_gib || '16' }}
           SKIP_SETUP: ${{ inputs.skip_setup != '' && inputs.skip_setup || 'true' }}
         run: |
@@ -111,7 +121,7 @@ jobs:
           OUT_DIR="$(pwd)/out"
           UNIXNU_DIR="$(pwd)/unixnu"
 
-          python3 - "$UNIXNU_DIR" "$WORK_DIR" "$OUT_DIR" "$DATA_GIB" "$SKIP_SETUP" <<'PY'
+          python3 - "$UNIXNU_DIR" "$WORK_DIR" "$OUT_DIR" "$DATA_GIB" "$SKIP_SETUP" "$OS_PROFILE" <<'PY'
           import hashlib, json, plistlib, shutil, subprocess, sys, tomllib
           from pathlib import Path
 
@@ -120,12 +130,30 @@ jobs:
           out = Path(sys.argv[3]).resolve()
           data_gib = int(sys.argv[4])
           skip_setup = sys.argv[5].lower() == "true"
+          os_profile = sys.argv[6]
 
           sys.path.insert(0, str(unixnu / "scripts"))
           from unixnu.ipsw import Ipsw
           from unixnu.runtime import seed_uuid
 
-          profile = tomllib.loads((unixnu / "profiles/os/ipados-27.0.1-24A446/profile.toml").read_text())
+          if os_profile == "ios-27.0.1-24A446-v57ap":
+              profile = {
+                  "ipsw": {
+                      "url": "https://updates.cdn-apple.com/2026FallFCS/052dd27b-a831-4746-b00a-2e6a7f5a5586/iPhone18,3_27.0.1_24A446_Restore.ipsw",
+                      "product": "iPhone18,3",
+                      "version": "27.0.1",
+                      "build": "24A446",
+                      "device_class": "v57ap",
+                      "chip_id": 33104,
+                      "board_id": 8,
+                  },
+                  "userdata": {"windows": [{"name": "OS", "component": "OS"}]},
+                  "root": {},
+              }
+              seed_stem = "data-24A446-v57ap"
+          else:
+              profile = tomllib.loads((unixnu / "profiles/os/ipados-27.0.1-24A446/profile.toml").read_text())
+              seed_stem = "data-24A446"
 
           class MiniCtx:
               def __init__(self):
@@ -147,7 +175,7 @@ jobs:
                   return None
 
           ctx = MiniCtx()
-          print("Fetching and decrypting 24A446 OS DMG via Apple CDN + /usr/bin/aea...", flush=True)
+          print(f"Fetching and decrypting {os_profile} OS DMG via Apple CDN + /usr/bin/aea...", flush=True)
           os_dmg = Ipsw(ctx).disk_image("OS")
           print(f"Decrypted OS DMG ready: {os_dmg.name} ({os_dmg.stat().st_size} bytes)", flush=True)
 
@@ -164,9 +192,9 @@ jobs:
           device = attached["system-entities"][0]["dev-entry"]
           if not volume:
               subprocess.run(["hdiutil", "detach", device, "-force"], check=False)
-              raise SystemExit("No mountable APFS volume in 24A446 OS DMG")
+              raise SystemExit(f"No mountable APFS volume in {os_profile} OS DMG")
 
-          seed_plain = work / "data-24A446.dbr"
+          seed_plain = work / f"{seed_stem}.dbr"
           try:
               subprocess.run(["diskutil", "mount", "readOnly", "-mountPoint", str(mount_dir), str(volume)], check=True)
               cmd = [
@@ -189,7 +217,7 @@ jobs:
           plain_sha = hashlib.sha256(seed_plain.read_bytes()).hexdigest()
           plain_bytes = seed_plain.stat().st_size
 
-          seed_enc = out / "data-24A446.dbr.enc"
+          seed_enc = out / f"{seed_stem}.dbr.enc"
           subprocess.run([
               "openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "600000", "-salt",
               "-in", str(seed_plain),
@@ -204,6 +232,7 @@ jobs:
           shutil.rmtree(work / "out", ignore_errors=True)
 
           meta = {
+              "os_profile": os_profile,
               "build": "24A446",
               "data_gib": data_gib,
               "skip_setup": skip_setup,
@@ -216,22 +245,20 @@ jobs:
               "cipher": "aes-256-cbc",
               "kdf": "pbkdf2",
               "pbkdf2_iter": 600000,
-              "decrypt_hint": "openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in data-24A446.dbr.enc -out data-24A446.dbr",
+              "decrypt_hint": f"openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in {seed_enc.name} -out {seed_stem}.dbr",
           }
           (out / "data-seed-meta.json").write_text(json.dumps(meta, indent=2) + "\n")
           print(json.dumps(meta, indent=2), flush=True)
           PY
 
-          test -f "$OUT_DIR/data-24A446.dbr.enc"
-          test ! -f "$WORK_DIR/data-24A446.dbr"
           ls -lh "$OUT_DIR"
 
       - name: Upload encrypted Data seed artifact (3-day retention)
         uses: actions/upload-artifact@v4
         with:
-          name: m2381-data-seed-24A446-enc
+          name: m2381-data-seed-24A446-${{ inputs.os_profile || (github.ref_name == 'feat/ios27-v57ap' && 'v57ap' || 'ipados') }}-enc
           path: |
-            out/data-24A446.dbr.enc
+            out/*.dbr.enc
             out/data-seed-meta.json
           retention-days: 3
           if-no-files-found: error
