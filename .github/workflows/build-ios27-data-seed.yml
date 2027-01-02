@@ -30,10 +30,10 @@ on:
         description: macOS 26 runner label
         type: choice
         options:
-          - macos-26
           - avrea-macos-26-8-vcpu
           - avrea-macos-26-16-vcpu
-        default: macos-26
+          - macos-26
+        default: avrea-macos-26-8-vcpu
       data_gib:
         description: Persistent APFS Data target size in GiB (must fit inside sda23 linux minus root image & 1 GiB log reserve)
         type: choice
@@ -65,7 +65,7 @@ env:
 
 jobs:
   build-encrypted-data-seed:
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'avrea-macos-26-8-vcpu' }}
     timeout-minutes: 90
     steps:
       - name: Enforce mandatory encryption passphrase secret
