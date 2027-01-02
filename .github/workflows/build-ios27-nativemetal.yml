@@ -9,8 +9,10 @@ on:
   push:
     branches:
       - feat/upstream-nativemetal
+      - feat/ios27-v57ap
     paths:
       - .github/workflows/build-ios27-nativemetal.yml
+      - package/M2381BrightnessBridge.mm
   workflow_dispatch:
     inputs:
       runner:
@@ -82,6 +84,20 @@ jobs:
           ref: ${{ inputs.nativemetal_ref || '46e522aa14d1ee44737b507b442fb0204e431352' }}
           path: unixnu/drivers/NativeMetal
           persist-credentials: false
+
+      - name: Check out m2381 brightness bridge source
+        uses: actions/checkout@v4
+        with:
+          path: m2381-repo
+          sparse-checkout: |
+            package/M2381BrightnessBridge.mm
+          persist-credentials: false
+
+      - name: Inject M2381BrightnessBridge.mm into NativeAdrenoMetalV2
+        run: |
+          cp -f m2381-repo/package/M2381BrightnessBridge.mm \
+            unixnu/drivers/NativeMetal/objc/NativeAdrenoMetalV2/M2381BrightnessBridge.mm
+          ls -la unixnu/drivers/NativeMetal/objc/NativeAdrenoMetalV2/M2381BrightnessBridge.mm
 
       - name: Select Xcode 26
         run: |
