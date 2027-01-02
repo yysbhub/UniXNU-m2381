@@ -1,0 +1,508 @@
+name: Build iOS 27 Encrypted Wireless Addon (V57AP 16K)
+
+# Builds and signs the iOS 27.0.1 (24A446 V57AP, 16 KiB pages) Wi-Fi + Bluetooth
+# userspace overlay and pinned public linux-firmware WCN7850 blobs on macOS 26
+# (Avrea runner), merges the launchd.plist cache from the V57AP OS DMG, packs a
+# delta NGPUADD2 archive, and AES-256-CBC encrypts it before upload.
+#
+# SECURITY GATE (public repository):
+#   Refuses to run unless repository secret UNIXNU_DATA_SEED_PASSPHRASE (>= 16
+#   chars) is configured. Unencrypted Apple OS/bluetoothd/launchd bytes are NEVER
+#   uploaded as artifacts.
+
+on:
+  push:
+    branches:
+      - feat/ios27-v57ap
+    paths:
+      - .github/workflows/build-ios27-wireless-addon.yml
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS 26 runner label
+        type: choice
+        options:
+          - avrea-macos-26-8-vcpu
+          - avrea-macos-26-16-vcpu
+          - macos-26
+        default: avrea-macos-26-8-vcpu
+      pagesize:
+        description: Codesign page size in bytes (must match kernel page size)
+        type: choice
+        options:
+          - "16384"
+          - "4096"
+        default: "16384"
+      unixnu_ref:
+        description: UniXNU/UniXNU commit
+        required: true
+        default: "45d3308c932cc32ee3b604900ed4e347a4ba59d1"
+      ath12k_ref:
+        description: UniXNU/Ath12kWifi commit (must match kernel ABI)
+        required: true
+        default: "247804bdb864f8ac7c7f3f105ed00954ebaae171"
+      qcabt_ref:
+        description: UniXNU/QcaBluetooth commit (must match kernel ABI)
+        required: true
+        default: "d9af761d485f8e5f8e11b2d5ff4f70d7a78c2455"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wireless-addon-v57ap-${{ github.ref }}-${{ inputs.pagesize || '16384' }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  build-encrypted-wireless-addon:
+    runs-on: ${{ inputs.runner || 'avrea-macos-26-8-vcpu' }}
+    timeout-minutes: 90
+    steps:
+      - name: Enforce mandatory encryption passphrase secret
+        env:
+          SEED_PASS: ${{ secrets.UNIXNU_DATA_SEED_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SEED_PASS}" ]; then
+            echo "::error::Secret UNIXNU_DATA_SEED_PASSPHRASE is not set. Refusing to build or upload Apple-derived wireless overlay on a public repository."
+            exit 1
+          fi
+          if [ "${#SEED_PASS}" -lt 16 ]; then
+            echo "::error::Secret UNIXNU_DATA_SEED_PASSPHRASE must be at least 16 characters long."
+            exit 1
+          fi
+          echo "Passphrase secret validated (length >= 16; value masked)."
+
+      - name: Check out UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref || '45d3308c932cc32ee3b604900ed4e347a4ba59d1' }}
+          path: unixnu
+          persist-credentials: false
+
+      - name: Check out UniXNU/Ath12kWifi
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/Ath12kWifi
+          ref: ${{ inputs.ath12k_ref || '247804bdb864f8ac7c7f3f105ed00954ebaae171' }}
+          path: ath12k
+          persist-credentials: false
+
+      - name: Check out UniXNU/QcaBluetooth
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/QcaBluetooth
+          ref: ${{ inputs.qcabt_ref || 'd9af761d485f8e5f8e11b2d5ff4f70d7a78c2455' }}
+          path: qcabt
+          persist-credentials: false
+
+      - name: Select Xcode 26 and verify toolchain
+        run: |
+          set -euo pipefail
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XCODE_DEV"
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          test -x /usr/bin/aea
+          command -v openssl
+          if ! command -v ipsw >/dev/null 2>&1; then
+            brew install --formula blacktop/tap/ipsw
+          fi
+          ipsw version
+          openssl version
+
+      - name: Build Wi-Fi supplicant, Bluetooth userland, WCN7850 firmware, launchd cache, and encrypt
+        env:
+          SEED_PASS: ${{ secrets.UNIXNU_DATA_SEED_PASSPHRASE }}
+          PAGESIZE: ${{ inputs.pagesize || '16384' }}
+        run: |
+          set -euo pipefail
+          mkdir -p work out
+          python3 - "$(pwd)/unixnu" "$(pwd)/ath12k" "$(pwd)/qcabt" "$(pwd)/work" "$(pwd)/out" "$PAGESIZE" <<'PY'
+          import hashlib
+          import importlib.util
+          import json
+          import os
+          import plistlib
+          import re
+          import shutil
+          import struct
+          import subprocess
+          import sys
+          import urllib.request
+          from pathlib import Path
+
+          unixnu = Path(sys.argv[1]).resolve()
+          ath12k = Path(sys.argv[2]).resolve()
+          qcabt = Path(sys.argv[3]).resolve()
+          work = Path(sys.argv[4]).resolve()
+          out = Path(sys.argv[5]).resolve()
+          pagesize = str(sys.argv[6])
+          assert pagesize in ("4096", "16384")
+
+          # Load build-boot-runtime helpers (merge_launchd_cache, sign_launchd_cache, addon_hashes)
+          spec = importlib.util.spec_from_file_location("bbr", unixnu / "scripts/build-boot-runtime.py")
+          bbr = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(bbr)
+
+          sys.path.insert(0, str(unixnu / "scripts"))
+          from unixnu.ipsw import Ipsw
+
+          def codesign_info(path: Path):
+              subprocess.run(["codesign", "--verify", "--strict", str(path)], check=True)
+              detail = subprocess.run(
+                  ["codesign", "--display", "--verbose=4", str(path)],
+                  check=True, capture_output=True, text=True,
+              ).stderr
+              cdhash = re.search(r"^CDHash=([0-9a-f]{40})$", detail, re.M)
+              ident = re.search(r"^Identifier=(.+)$", detail, re.M)
+              if not cdhash or not ident:
+                  raise SystemExit(f"Missing codesign identity for {path}")
+              return cdhash.group(1), ident.group(1)
+
+          def codesign_entitlements(path: Path):
+              raw = subprocess.run(
+                  ["codesign", "--display", "--entitlements", ":-", str(path)],
+                  check=True, capture_output=True,
+              ).stdout
+              return plistlib.loads(raw)
+
+          # 1. Build signed arm64e iOS 27 wpa_supplicant
+          print("[1/5] Building Ath12kWifi wpa_supplicant (arm64e ios27)...", flush=True)
+          subprocess.run([sys.executable, str(ath12k / "tools/fetch-sources.py")], check=True)
+          subprocess.run([sys.executable, str(ath12k / "tools/build-supplicant.py"), "--target", "ios", "--jobs", "8"], check=True)
+
+          wifi_stage = work / "wifi"
+          for sub in ("bin", "etc/wifi", "daemons", "firmware"):
+              (wifi_stage / sub).mkdir(parents=True, exist_ok=True)
+          sup_bin = wifi_stage / "bin/unixnu-wpa_supplicant"
+          shutil.copy2(ath12k / "out/wpa-ios/bin/wpa_supplicant", sup_bin)
+          sup_bin.chmod(0o755)
+          sup_ent = wifi_stage / "entitlements.plist"
+          sup_ent.write_bytes(plistlib.dumps({"com.apple.private.security.no-container": True}))
+          subprocess.run([
+              "codesign", "--force", "--sign", "-", "--pagesize", pagesize,
+              "--identifier", "org.unixnu.wifi.supplicant",
+              "--entitlements", str(sup_ent), str(sup_bin),
+          ], check=True)
+          sup_cdhash, _ = codesign_info(sup_bin)
+          print(f"  unixnu-wpa_supplicant CDHash={sup_cdhash}", flush=True)
+
+          (wifi_stage / "etc/wifi/wpa_supplicant.conf").write_text(
+              "# Networks arrive from the native Wi-Fi control channel.\nap_scan=1\n"
+          )
+          sup_job = {
+              "Label": "org.unixnu.wifi.supplicant",
+              "ProgramArguments": [
+                  "/usr/libexec/unixnu-wpa_supplicant", "-Dsheng", "-ien0",
+                  "-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf", "-q", "-s",
+              ],
+              "RunAtLoad": True,
+              "KeepAlive": True,
+              "ThrottleInterval": 3,
+              "UserName": "root",
+              "Umask": 0o77,
+              "ProcessType": "Interactive",
+          }
+          (wifi_stage / "daemons/org.unixnu.wifi.supplicant.plist").write_bytes(plistlib.dumps(sup_job))
+
+          # 2. Fetch pinned public linux-firmware WCN7850 Wi-Fi + Bluetooth blobs
+          print("[2/5] Fetching pinned public linux-firmware WCN7850 Wi-Fi & BT blobs...", flush=True)
+          LFW_REV = "a4ce85e98a33fa1021c31d1887fc2dffed27e8dd"
+          LFW_BASE = f"https://gitlab.com/kernel-firmware/linux-firmware/-/raw/{LFW_REV}"
+
+          def fetch_verified(rel_url: str, expected_bytes: int, expected_sha: str) -> bytes:
+              req = urllib.request.Request(f"{LFW_BASE}/{rel_url}", headers={"User-Agent": "UniXNU-m2381/1.0"})
+              with urllib.request.urlopen(req, timeout=120) as resp:
+                  data = resp.read()
+              actual_sha = hashlib.sha256(data).hexdigest()
+              if len(data) != expected_bytes or actual_sha != expected_sha:
+                  raise SystemExit(f"Hash mismatch for {rel_url}: len={len(data)} sha={actual_sha}")
+              return data
+
+          # Derive mobile SM8550 BDFs (sheng_wifi_bdf.py logic) from upstream board-2.bin
+          def derive_mobile_bdf(source: bytes) -> dict[str, bytes]:
+              def records(buf):
+                  at = 0
+                  while at < len(buf):
+                      if len(buf) - at < 8:
+                          raise ValueError("truncated BDF TLV")
+                      tag, size = struct.unpack_from("<II", buf, at)
+                      end = at + 8 + size
+                      padded = (end + 3) & ~3
+                      if padded > len(buf):
+                          raise ValueError("BDF TLV out of bounds")
+                      yield tag, buf[at + 8:end], buf[end:padded]
+                      at = padded
+              def pack(tag, payload, padding=b""):
+                  return struct.pack("<II", tag, len(payload)) + payload + b"\0" * ((-len(payload)) & 3)
+              outer = list(records(source[20:]))
+              boards = [i for i, r in enumerate(outer) if r[0] == 0]
+              def payload_of(index):
+                  return next(v for k, v, _ in records(outer[boards[index]][1]) if k == 1)
+              mobile, fallback = payload_of(7), payload_of(20)
+              for idx in (6, 20):
+                  at = boards[idx]
+                  tag, data, padding = outer[at]
+                  data = b"".join(pack(k, mobile if k == 1 else v, pad) for k, v, pad in records(data))
+                  outer[at] = (tag, data, padding)
+              for at in boards:
+                  tag, data, padding = outer[at]
+                  outer[at] = (tag, b"".join(pack(k, v, pad) for k, v, pad in records(data)), padding)
+              return {
+                  "board-2.bin": source[:20] + b"".join(pack(*r) for r in outer),
+                  "board.bin": fallback,
+              }
+
+          amss_bin = fetch_verified(
+              "ath12k/WCN7850/hw2.0/amss.bin", 6090816,
+              "43aadfd3df887f27de74020273aee484bac6a31dd53068f91baf2a9b094d6a68",
+          )
+          m3_bin = fetch_verified(
+              "ath12k/WCN7850/hw2.0/m3.bin", 299660,
+              "0e72f44df7defc269fe92dcea25d4d409046c04b77d41c510c52879b3dfc1055",
+          )
+          upstream_bdf = fetch_verified(
+              "ath12k/WCN7850/hw2.0/board-2.bin", 2431968,
+              "6a98237c743d864773a547e81e23f0c6dc721dcd7331926bee7381e2152e00fd",
+          )
+          derived = derive_mobile_bdf(upstream_bdf)
+          assert len(derived["board-2.bin"]) == 2431960
+          assert hashlib.sha256(derived["board-2.bin"]).hexdigest() == "80886540eb297dbf729895bac3007c0e1d0623d5de0070b78baa63c9aa35fef3"
+          assert len(derived["board.bin"]) == 88760
+          assert hashlib.sha256(derived["board.bin"]).hexdigest() == "d4f92e9f11bc530d7287f346b96ad3f7e56e6ad6c12f2a0977b267a0ee274a6a"
+          (wifi_stage / "firmware/amss.bin").write_bytes(amss_bin)
+          (wifi_stage / "firmware/m3.bin").write_bytes(m3_bin)
+          (wifi_stage / "firmware/board-2.bin").write_bytes(derived["board-2.bin"])
+          (wifi_stage / "firmware/board.bin").write_bytes(derived["board.bin"])
+
+          bt_fw_dir = work / "bt-firmware"
+          bt_fw_dir.mkdir(parents=True, exist_ok=True)
+          (bt_fw_dir / "hmtbtfw20.tlv").write_bytes(fetch_verified(
+              "qca/hmtbtfw20.tlv", 270120,
+              "f1c00f4640a5c4e5dc36a2574d3d1d0afcfd1ab58a84f217dce4b1bb73cba981",
+          ))
+          (bt_fw_dir / "hmtnv20.bin").write_bytes(fetch_verified(
+              "qca/hmtnv20.bin", 9508,
+              "c26b340bbc8b617304610c774627ac4879194705eea7a7c7b13e3593903befd9",
+          ))
+
+          # 3. Fetch V57AP (iPhone18,3 24A446) OS DMG, build BT userland + merge launchd.plist
+          print("[3/5] Fetching V57AP OS DMG via Apple CDN + /usr/bin/aea...", flush=True)
+          profile = {
+              "ipsw": {
+                  "url": "https://updates.cdn-apple.com/2026FallFCS/052dd27b-a831-4746-b00a-2e6a7f5a5586/iPhone18,3_27.0.1_24A446_Restore.ipsw",
+                  "product": "iPhone18,3",
+                  "version": "27.0.1",
+                  "build": "24A446",
+                  "device_class": "v57ap",
+                  "chip_id": 33104,
+                  "board_id": 8,
+              },
+              "userdata": {"windows": [{"name": "OS", "component": "OS"}]},
+              "root": {},
+          }
+          class MiniCtx:
+              def __init__(self):
+                  self.tree = unixnu
+                  self.out = work / "ipsw-out"
+                  self.out_root = self.out
+                  self.work = work / "ipsw-work"
+                  self.logs = work / "ipsw-logs"
+                  for d in (self.out, self.work, self.logs):
+                      d.mkdir(parents=True, exist_ok=True)
+                  self.board = {
+                      "ipsw": profile["ipsw"],
+                      "userdata": profile["userdata"],
+                      "root": profile["root"],
+                  }
+                  self.args = type("Args", (), {"ipsw": None})()
+              def option_text(self, *a, **kw):
+                  return None
+
+          os_dmg = Ipsw(MiniCtx()).disk_image("OS")
+          print(f"  Decrypted OS DMG ready: {os_dmg.name} ({os_dmg.stat().st_size} B)", flush=True)
+
+          mount_dir = work / "os-mount"
+          mount_dir.mkdir(parents=True, exist_ok=True)
+          attached = plistlib.loads(subprocess.check_output(
+              ["hdiutil", "attach", "-readonly", "-nobrowse", "-noverify", "-nomount", "-plist", str(os_dmg)]
+          ))
+          volume = next(
+              (item.get("dev-entry") for item in attached.get("system-entities", [])
+               if item.get("potentially-mountable") and item.get("dev-entry")),
+              None,
+          )
+          device = attached["system-entities"][0]["dev-entry"]
+          if not volume:
+              subprocess.run(["hdiutil", "detach", device, "-force"], check=False)
+              raise SystemExit("No mountable APFS volume in V57AP OS DMG")
+
+          bt_userland = work / "bt-userland"
+          xpc_dir = work / "xpc"
+          xpc_dir.mkdir(parents=True, exist_ok=True)
+          launchd_cache = xpc_dir / "launchd.plist"
+          try:
+              subprocess.run(["diskutil", "mount", "readOnly", "-mountPoint", str(mount_dir), str(volume)], check=True)
+
+              orig_btd = mount_dir / "usr/sbin/bluetoothd"
+              assert orig_btd.is_file(), "Missing usr/sbin/bluetoothd in V57AP OS DMG"
+              print("[4/5] Building signed Bluetooth userland (BlueTool, QcaBTType0.dylib, patched bluetoothd)...", flush=True)
+              subprocess.run([
+                  sys.executable, str(qcabt / "tools/build-userland.py"),
+                  str(bt_userland),
+                  "--bluetoothd", str(orig_btd),
+                  "--os", "ios27",
+                  "--pagesize", pagesize,
+              ], check=True)
+
+              # Apply V57AP standard BT 5.0 Extended Advertising channel patch (0x1000b61e4: sub w8, w8, #0x50 -> nop)
+              btd_path = bt_userland / "bin/bluetoothd"
+              orig_ent = codesign_entitlements(orig_btd)
+              _, orig_id = codesign_info(orig_btd)
+              blob = bytearray(btd_path.read_bytes())
+              ncmds = struct.unpack_from("<I", blob, 16)[0]
+              cur = 32
+              ctx_off = None
+              for _ in range(ncmds):
+                  cmd, cmdsize = struct.unpack_from("<II", blob, cur)
+                  if cmd == 0x19:
+                      vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<4Q", blob, cur + 24)
+                      if vmaddr <= 0x1000b61dc < vmaddr + filesize:
+                          ctx_off = fileoff + (0x1000b61dc - vmaddr)
+                          break
+                  cur += cmdsize
+              assert ctx_off is not None, "VA 0x1000b61dc not mapped in bluetoothd"
+              actual = struct.unpack_from("<4I", blob, ctx_off)
+              expected = (0x394177e9, 0x0b091108, 0x51014108, 0x3900c3e8)
+              assert actual == expected, f"bluetoothd ext-adv opcode mismatch: {[hex(w) for w in actual]}"
+              struct.pack_into("<I", blob, ctx_off + 8, 0xd503201f)
+              btd_path.write_bytes(bytes(blob))
+              btd_path.chmod(0o755)
+              subprocess.run([
+                  "codesign", "--force", "--sign", "-", "--pagesize", pagesize,
+                  "--preserve-metadata=identifier,entitlements,flags", str(btd_path),
+              ], check=True)
+              btd_cdhash, btd_id = codesign_info(btd_path)
+              assert btd_id == orig_id and codesign_entitlements(btd_path) == orig_ent, "bluetoothd metadata drift"
+              print(f"  Patched & re-signed bluetoothd CDHash={btd_cdhash}", flush=True)
+
+              bt_report = json.loads((bt_userland / "report.json").read_text())
+              bt_report["files"]["bin/bluetoothd"].update(
+                  cdhash=btd_cdhash,
+                  sha256=hashlib.sha256(btd_path.read_bytes()).hexdigest(),
+                  bytes=btd_path.stat().st_size,
+              )
+              marker = {
+                  "native_input_sha256": bt_report["native_input_sha256"],
+                  "files": {name: item["sha256"] for name, item in bt_report["files"].items()},
+              }
+              (bt_userland / "bin/QcaBluetooth.runtime").write_text(json.dumps(marker, sort_keys=True) + "\n")
+
+              # Merge org.unixnu.wifi.supplicant + com.apple.BlueTool overrides into launchd.plist
+              orig_launchd = mount_dir / "System/Library/xpc/launchd.plist"
+              assert orig_launchd.is_file(), "Missing System/Library/xpc/launchd.plist"
+              cache_report = bbr.merge_launchd_cache(
+                  orig_launchd,
+                  wifi_stage / "daemons",
+                  launchd_cache,
+                  job_environment=None,
+                  job_overrides=bt_report.get("launchd_job_overrides"),
+              )
+              sig_report = bbr.sign_launchd_cache(launchd_cache, pagesize=int(pagesize))
+              cache_report.update(sig_report)
+              print(f"  Merged & signed launchd.plist CDHash={sig_report['cdhash']}", flush=True)
+          finally:
+              subprocess.run(["diskutil", "unmount", str(mount_dir), "force"], check=False)
+              subprocess.run(["hdiutil", "detach", device, "-force"], check=False)
+
+          # 5. Pack delta NGPUADD2 archive, collect verified CDHashes, encrypt, and wipe plaintext
+          print("[5/5] Packing NGPUADD2 wireless overlay, collecting CDHashes, and encrypting...", flush=True)
+          empty_addon = work / "empty.bin"
+          empty_addon.write_bytes(b"NGPUADD2" + struct.pack("<IIQ", 0, 0, 24))
+          wireless_plain = work / f"wireless-addon-v57ap-{pagesize}.bin"
+          subprocess.run([
+              sys.executable, str(unixnu / "scripts/addon-add-dir.py"),
+              str(empty_addon), str(wireless_plain),
+              "wifi-bin", str(wifi_stage / "bin"),
+              "etc/wifi", str(wifi_stage / "etc/wifi"),
+              "daemons", str(wifi_stage / "daemons"),
+              "xpc", str(xpc_dir),
+              "firmware/ath12k/WCN7850/hw2.0", str(wifi_stage / "firmware"),
+              "bluetooth-bin", str(bt_userland / "bin"),
+              "bluetooth-lib", str(bt_userland / "lib"),
+              "firmware/qca", str(bt_fw_dir),
+          ], check=True)
+
+          cdhashes = sorted(set(bbr.addon_hashes(wireless_plain, work / "verify-hashes")))
+          assert len(cdhashes) == 5, f"Expected 5 wireless CDHashes, got {len(cdhashes)}: {cdhashes}"
+          plain_bytes = wireless_plain.stat().st_size
+          plain_sha = hashlib.sha256(wireless_plain.read_bytes()).hexdigest()
+
+          wireless_enc = out / f"wireless-addon-v57ap-{pagesize}.bin.enc"
+          subprocess.run([
+              "openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "600000", "-salt",
+              "-in", str(wireless_plain),
+              "-out", str(wireless_enc),
+              "-pass", "env:SEED_PASS",
+          ], check=True)
+          enc_bytes = wireless_enc.stat().st_size
+          enc_sha = hashlib.sha256(wireless_enc.read_bytes()).hexdigest()
+
+          # Wipe all plaintext Apple/firmware staging before upload
+          shutil.rmtree(work, ignore_errors=True)
+
+          meta = {
+              "os_profile": "ios-27.0.1-24A446-v57ap",
+              "build": "24A446",
+              "pagesize": int(pagesize),
+              "ath12k_commit": subprocess.check_output(["git", "-C", str(ath12k), "rev-parse", "HEAD"], text=True).strip(),
+              "qcabt_commit": subprocess.check_output(["git", "-C", str(qcabt), "rev-parse", "HEAD"], text=True).strip(),
+              "cdhashes": cdhashes,
+              "launchd_cache": {
+                  "cdhash": sig_report["cdhash"],
+                  "detached_signature_sha256": sig_report["detached_signature_sha256"],
+              },
+              "plaintext_bytes": plain_bytes,
+              "plaintext_sha256": plain_sha,
+              "encrypted_file": wireless_enc.name,
+              "encrypted_bytes": enc_bytes,
+              "encrypted_sha256": enc_sha,
+              "cipher": "aes-256-cbc",
+              "kdf": "pbkdf2",
+              "pbkdf2_iter": 600000,
+          }
+          (out / "wireless-addon-meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+          print(json.dumps(meta, indent=2), flush=True)
+          PY
+
+          ls -lh out/
+
+      - name: Upload encrypted wireless addon artifact (3-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: m2381-wireless-addon-24A446-v57ap-${{ inputs.pagesize || '16384' }}-enc
+          path: |
+            out/wireless-addon-v57ap-*.bin.enc
+            out/wireless-addon-meta.json
+          retention-days: 3
+          if-no-files-found: error
