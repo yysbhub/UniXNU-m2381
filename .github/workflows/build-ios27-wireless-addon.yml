@@ -44,7 +44,7 @@ on:
       qcabt_ref:
         description: UniXNU/QcaBluetooth commit (must match kernel ABI)
         required: true
-        default: "d9af761d485f8e5f8e11b2d5ff4f70d7a78c2455"
+        default: "2e10ce0cb3282d24ba511dc3ac11b9d108ec2073"
 
 permissions:
   contents: read
@@ -98,7 +98,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/QcaBluetooth
-          ref: ${{ inputs.qcabt_ref || 'd9af761d485f8e5f8e11b2d5ff4f70d7a78c2455' }}
+          ref: ${{ inputs.qcabt_ref || '2e10ce0cb3282d24ba511dc3ac11b9d108ec2073' }}
           path: qcabt
           persist-credentials: false
 
